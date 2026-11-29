@@ -1,44 +1,45 @@
-version: '3.8'
+# Lab 10: FastAPI on http://localhost:8000 and Streamlit on http://localhost:8501.
+#
+#   docker compose up --build            (from the repo root)
+#   cd docker && docker compose up --build   (same thing; that file includes this one)
+#
+# The two apps run as separate containers from the same images deployed to Cloud Run
+# (docker/Dockerfile.api, docker/Dockerfile.ui), so what runs locally is what ships.
+#
+# Configuration comes from .env in the repo root if present (copy .env.example):
+# OPENAI_API_KEY for RAG generation, and optionally GCS_BUCKET_NAME /
+# VECTOR_INDEX_BUCKET with GOOGLE_APPLICATION_CREDENTIALS to read from GCS. Without
+# them the API serves whatever is under ./data (payloads, structured JSON, vector_db).
 
 services:
-  # FastAPI Backend
   api:
-    build: .
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.api
     ports:
       - "8000:8000"
-    environment:
-      - GCP_PROJECT_ID=${GCP_PROJECT_ID}
-      - GCS_BUCKET_NAME=${GCS_BUCKET_NAME}
-      - GOOGLE_APPLICATION_CREDENTIALS=/app/credentials.json
+    env_file:
+      - path: .env
+        required: false
     volumes:
-      - ./credentials.json:/app/credentials.json:ro
-    command: ["python", "-m", "uvicorn", "src.backend.api:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+      - ./data:/app/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    networks:
-      - pe-dashboard
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
-  # Streamlit Frontend
-  frontend:
-    build: .
+  ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.ui
     ports:
       - "8501:8501"
     environment:
+      # Service name on the compose network, not localhost: inside the UI container,
+      # localhost is the UI container itself.
       - API_BASE=http://api:8000
-    command: ["streamlit", "run", "src/frontend/streamlit_app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
     depends_on:
       api:
         condition: service_healthy
-    networks:
-      - pe-dashboard
-
-networks:
-  pe-dashboard:
-    driver: bridge
-
-volumes:
-  gcs-data:
-    driver: local

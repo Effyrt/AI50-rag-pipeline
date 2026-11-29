@@ -291,3 +291,43 @@ class TestLeastPrivilege:
     def test_ui_gets_no_data_access(self):
         setup = (GCP_DIR / "setup_gcp.sh").read_text()
         assert not re.search(r"grant_\w+ .*ai50-ui-sa", setup)
+
+
+class TestLocalDocker:
+    """Lab 10: `docker compose up` serves FastAPI on :8000 and Streamlit on :8501."""
+
+    @pytest.fixture(scope="class")
+    def compose(self):
+        return yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+
+    def test_compose_runs_api_and_ui_from_the_cloud_run_images(self, compose):
+        services = compose["services"]
+        assert services["api"]["build"]["dockerfile"] == "docker/Dockerfile.api"
+        assert services["ui"]["build"]["dockerfile"] == "docker/Dockerfile.ui"
+        assert "8000:8000" in services["api"]["ports"]
+        assert "8501:8501" in services["ui"]["ports"]
+
+    def test_ui_reaches_api_by_service_name(self, compose):
+        assert "API_BASE=http://api:8000" in compose["services"]["ui"]["environment"]
+
+    def test_healthcheck_tool_exists_in_api_image(self, compose):
+        """The old root image health-checked with curl but never installed it, so the
+        UI (depends_on: service_healthy) never started."""
+        assert "curl" in compose["services"]["api"]["healthcheck"]["test"]
+        assert "curl" in (REPO_ROOT / "docker" / "Dockerfile.api").read_text().split("pip install")[0]
+
+    def test_docker_dir_compose_includes_root(self):
+        """README says `cd docker && docker compose up`; that file used `build: ..`,
+        which built the root Dockerfile and started only the API."""
+        spec = yaml.safe_load((REPO_ROOT / "docker" / "docker-compose.yml").read_text())
+        assert spec == {"include": ["../docker-compose.yml"]}
+
+    def test_root_dockerfile_serves_both_apps(self):
+        """Lab 10 task 2: `docker build -t pe-dashboard .` must give FastAPI + Streamlit."""
+        dockerfile = (REPO_ROOT / "Dockerfile").read_text()
+        cmd = next(line for line in dockerfile.splitlines() if line.startswith("CMD"))
+        assert "uvicorn src.backend.api:app" in cmd and "--port 8000" in cmd
+        assert "streamlit run src/frontend/streamlit_app.py" in cmd and "8501" in cmd
+        if "curl" in dockerfile.split("HEALTHCHECK", 1)[-1]:
+            assert "apt-get install" in dockerfile and " curl" in dockerfile
+        assert "python:3.9" not in dockerfile

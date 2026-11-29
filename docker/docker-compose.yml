@@ -1,13 +1,7 @@
-version: "3.9"
-
-services:
-  app:
-    build: ..
-    container_name: pe-dashboard-app
-    ports:
-      - "8000:8000"
-      - "8501:8501"
-    volumes:
-      - ../data:/app/data
-    environment:
-      - PYTHONUNBUFFERED=1
+# Lab 10, run from this directory:  cd docker && docker compose up --build
+#
+# Includes the root docker-compose.yml so there is one definition. Paths inside it are
+# resolved relative to the repo root. This file used to `build: ..`, which picked up the
+# root Dockerfile: a Python 3.9 image that started only the API (nothing on :8501).
+include:
+  - ../docker-compose.yml

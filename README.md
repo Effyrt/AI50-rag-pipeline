@@ -89,7 +89,8 @@ Codelab Document:
 
 ### Prerequisites
 
-- Python 3.10+
+- Python 3.11 (3.10–3.12 work; **3.13 does not** — the pinned `numpy==1.26.4` and
+  Playwright's `greenlet` have no 3.13 wheels and fail to build)
 - Google Cloud Platform account with billing enabled
 - `gcloud` CLI installed and configured
 - OpenAI API key (for LLM extraction)
@@ -102,7 +103,7 @@ git clone https://github.com/Effyrt/AI50-rag-pipeline.git
 cd AI50-rag-pipeline
 
 # Create virtual environment
-python -m venv .venv
+python3.11 -m venv .venv
 source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
 # Install dependencies
@@ -129,8 +130,18 @@ streamlit run src/frontend/streamlit_app.py
 ### Docker (Local Testing)
 
 ```bash
-cd docker
-docker compose up --build
+docker compose up --build        # from the repo root (or: cd docker && docker compose up --build)
+```
+
+Starts two containers from the same images deployed to Cloud Run: FastAPI on
+http://localhost:8000 and Streamlit on http://localhost:8501. `./data` is mounted into the
+API, and `.env` is read if present.
+
+Single-container alternative (Lab 10's `docker build -t pe-dashboard .`):
+
+```bash
+docker build -t pe-dashboard .
+docker run -p 8000:8000 -p 8501:8501 --env-file .env -v "$PWD/data:/app/data" pe-dashboard
 ```
 
 ## ☁️ GCP Deployment
@@ -276,9 +287,13 @@ AI50-rag-pipeline/
 │   ├── setup_gcp.sh
 │   ├── build_and_deploy.sh
 │   └── setup_composer.sh
+├── Dockerfile                         # single-container API + UI (docker build -t pe-dashboard .)
+├── docker-compose.yml                 # API + UI as two containers (Lab 10)
 ├── docker/
-│   ├── docker-compose.airflow.yml     # local Airflow
-│   └── Dockerfile
+│   ├── Dockerfile.api                 # FastAPI image (local compose + Cloud Run)
+│   ├── Dockerfile.ui                  # Streamlit image (local compose + Cloud Run)
+│   ├── docker-compose.yml             # includes ../docker-compose.yml
+│   └── docker-compose.airflow.yml     # local Airflow
 ├── docs/
 │   ├── ROADMAP.md                     # remediation roadmap
 │   ├── GCP_DEPLOYMENT_GUIDE.md
