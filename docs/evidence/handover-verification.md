@@ -17,7 +17,7 @@ API key and GCP access, ideally whoever wrote the least of the code.
 | 3 | `docker compose up` → both services respond | ◐ compose config validated; UI image built; API image not built (PyTorch index blocked here) |
 | 4 | Generate one dashboard per pipeline | ◐ Structured renders all 8 sections from **sample** data; RAG blocked (embedding model download denied by network policy) |
 | 5 | Run both DAGs against local Airflow | ◐ All 3 DAGs parse with Airflow 2.9.3; credential-free tasks run; Cloud Run tasks need GCP |
-| 6 | `pytest` green | ✅ 204 passed, 1 skipped in the clean clone (209 after later commits) |
+| 6 | `pytest` green | ✅ 204 passed, 1 skipped in the clean clone (211 after later commits) |
 
 ---
 
@@ -197,7 +197,7 @@ $ pip install -r requirements-dev.txt && pytest tests/
 204 passed, 1 skipped
 ```
 
-(209 passed after the Docker-config and test-isolation commits that followed.)
+(211 passed after the Docker-config, dependency-pin and test-isolation commits that followed.)
 
 ---
 

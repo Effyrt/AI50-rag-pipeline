@@ -700,7 +700,7 @@ vCPU-s monthly allowance — about **6 runs/month**. Weekly fits; daily does not
 | Cloud Run Jobs that start and match what the DAGs expect | 0 of 3 | 0 of 3 * | 3 of 3 † | **3 of 3** |
 | Documented claims contradicting code | 10 | 0 * | 0 | **0** |
 | Silent-fallback code paths | 3 | 0 | 0 | **0** |
-| Automated tests | 0 | 115 | **209 passing** | passing in CI |
+| Automated tests | 0 | 115 | **211 passing** | passing in CI |
 
 \* Overstated at the time: the 2026-11-29 review (below) found the job images could not
 start, the RAG job was never deployed, and the DAGs' verification read paths nothing wrote.
