@@ -7,6 +7,11 @@ set -e
 PROJECT_ID="gen-lang-client-0653324487"
 REGION="us-central1"
 
+# Per-workload identities created by setup_gcp.sh (roadmap T-5.3). Without
+# --service-account, Cloud Run uses the default compute account, which holds the
+# project-wide Editor role.
+sa() { echo "$1@${PROJECT_ID}.iam.gserviceaccount.com"; }
+
 echo "=================================================="
 echo "Building and Deploying AI50 Pipeline to GCP"
 echo "=================================================="
@@ -22,6 +27,15 @@ gcloud builds submit \
 echo "Building extractor image..."
 gcloud builds submit \
   --config=gcp/cloudbuild.extractor.yaml \
+  --project=$PROJECT_ID \
+  .
+
+# Build and push the RAG index builder image. The DAGs run a job called
+# ai50-rag-index-builder, but nothing built or deployed it, so build_rag_index and
+# update_vector_db failed with NotFound on every run.
+echo "Building RAG index builder image..."
+gcloud builds submit \
+  --config=gcp/cloudbuild.rag.yaml \
   --project=$PROJECT_ID \
   .
 
@@ -53,7 +67,9 @@ deploy_job ai50-scraper \
   --task-timeout=7200 \
   --parallelism=10 \
   --task-count=50 \
-  --max-retries=1
+  --max-retries=1 \
+  --service-account="$(sa ai50-scraper-sa)" \
+  --set-env-vars="GCP_PROJECT_ID=${PROJECT_ID}"
 
 # Extractor job.
 # NOTE: `--task-timeout` is the correct flag for Cloud Run *Jobs*; the previous
@@ -66,7 +82,20 @@ deploy_job ai50-extractor \
   --cpu=2 \
   --task-timeout=7200 \
   --max-retries=2 \
+  --service-account="$(sa ai50-extractor-sa)" \
+  --set-env-vars="GCP_PROJECT_ID=${PROJECT_ID}" \
   --set-secrets=OPENAI_API_KEY=openai-api-key:latest
+
+# RAG index builder job. Rebuilds the Chroma index from every company's current pages
+# and uploads it to gs://<raw>/vector_index/, which the API downloads at startup.
+deploy_job ai50-rag-index-builder \
+  --image=gcr.io/$PROJECT_ID/ai50-rag-index-builder:latest \
+  --memory=4Gi \
+  --cpu=2 \
+  --task-timeout=3600 \
+  --max-retries=1 \
+  --service-account="$(sa ai50-rag-indexer-sa)" \
+  --set-env-vars="GCP_PROJECT_ID=${PROJECT_ID},GCS_BUCKET=${PROJECT_ID}-raw-data"
 
 # ==================================================================================
 # Cloud Run SERVICES: FastAPI backend + Streamlit frontend (Lab 10)
@@ -110,7 +139,8 @@ gcloud run deploy ai50-api \
   --cpu=1 \
   --timeout=300 \
   --port=8000 \
-  --set-env-vars="GCP_PROJECT_ID=${PROJECT_ID},GCS_BUCKET_NAME=${PROJECT_ID}-structured-data,RAG_LLM_MODEL=gpt-4o-mini" \
+  --service-account="$(sa ai50-api-sa)" \
+  --set-env-vars="GCP_PROJECT_ID=${PROJECT_ID},GCS_BUCKET_NAME=${PROJECT_ID}-structured-data,VECTOR_INDEX_BUCKET=${PROJECT_ID}-raw-data,RAG_LLM_MODEL=gpt-4o-mini" \
   --set-secrets=OPENAI_API_KEY=openai-api-key:latest \
   || { echo "FATAL: failed to deploy ai50-api" >&2; exit 1; }
 
@@ -138,6 +168,7 @@ gcloud run deploy ai50-ui \
   --timeout=300 \
   --port=8501 \
   --session-affinity \
+  --service-account="$(sa ai50-ui-sa)" \
   --set-env-vars="API_BASE=${API_URL}" \
   || { echo "FATAL: failed to deploy ai50-ui" >&2; exit 1; }
 
@@ -162,6 +193,7 @@ echo ""
 echo "Cloud Run jobs (batch pipeline):"
 echo "  🌐 ai50-scraper"
 echo "  📊 ai50-extractor"
+echo "  🧠 ai50-rag-index-builder"
 echo ""
 echo "Cloud Run services (Lab 10 — scale to zero, within the free tier):"
 echo "  🔌 ai50-api  $API_URL"

@@ -83,28 +83,37 @@ schedule_run_job() {
 }
 
 # The scraper runs on the given schedule; the extractor runs 2 hours later, allowing
-# the 50-company scrape to finish. This is a deliberate simplification over Airflow's
-# real task dependency - if strict sequencing matters, use the DAGs.
-EXTRACTOR_SCHEDULE=$(python3 - "$SCHEDULE" <<'PY'
+# the 50-company scrape to finish, and the RAG index rebuild 1 hour after that. This is
+# a deliberate simplification over Airflow's real task dependency - if strict
+# sequencing matters, use the DAGs. Three scheduler jobs is exactly the free allowance.
+shift_schedule() {
+python3 - "$1" "$2" <<'PY'
 import sys
 
 minute, hour, dom, month, dow = sys.argv[1].split()
-shifted = int(hour) + 2
+offset = int(sys.argv[2])
+shifted = int(hour) + offset
 if shifted > 23 and (dom != "*" or dow != "*"):
     # Shifting past midnight would move the run into the next day, but the day-of-month
     # and day-of-week fields would still name the original day - scheduling the
     # extractor a whole period after the scrape. Refuse rather than get it subtly wrong.
     sys.exit(
-        f"Scrape hour {hour} + 2h crosses midnight with a day constraint "
-        f"(dom={dom}, dow={dow}). Set SCHEDULE to an hour <= 21, or create the "
-        f"extractor scheduler job manually."
+        f"Scrape hour {hour} + {offset}h crosses midnight with a day constraint "
+        f"(dom={dom}, dow={dow}). Set SCHEDULE to an hour <= {23 - offset}, or create "
+        f"the downstream scheduler jobs manually."
     )
 print(" ".join([minute, str(shifted % 24), dom, month, dow]))
 PY
-) || { echo "FATAL: could not derive the extractor schedule" >&2; exit 1; }
+}
 
-schedule_run_job ai50-scrape-weekly     ai50-scraper   "$SCHEDULE"
-schedule_run_job ai50-extract-weekly    ai50-extractor "$EXTRACTOR_SCHEDULE"
+EXTRACTOR_SCHEDULE=$(shift_schedule "$SCHEDULE" 2) \
+  || { echo "FATAL: could not derive the extractor schedule" >&2; exit 1; }
+RAG_SCHEDULE=$(shift_schedule "$SCHEDULE" 3) \
+  || { echo "FATAL: could not derive the RAG index schedule" >&2; exit 1; }
+
+schedule_run_job ai50-scrape-weekly     ai50-scraper           "$SCHEDULE"
+schedule_run_job ai50-extract-weekly    ai50-extractor         "$EXTRACTOR_SCHEDULE"
+schedule_run_job ai50-rag-index-weekly  ai50-rag-index-builder "$RAG_SCHEDULE"
 
 echo ""
 echo "=================================================="
@@ -113,6 +122,7 @@ echo "=================================================="
 echo ""
 echo "  ai50-scrape-weekly    $SCHEDULE            → ai50-scraper"
 echo "  ai50-extract-weekly   $EXTRACTOR_SCHEDULE  → ai50-extractor"
+echo "  ai50-rag-index-weekly $RAG_SCHEDULE  → ai50-rag-index-builder"
 echo ""
 echo "Trigger one now to test:"
 echo "  gcloud scheduler jobs run ai50-scrape-weekly --location=$REGION"

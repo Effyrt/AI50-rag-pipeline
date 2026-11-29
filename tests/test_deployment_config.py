@@ -5,6 +5,7 @@ and the two regressions that previously hid failures in the deploy scripts.
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -208,3 +209,85 @@ class TestWorkflows:
         source = (WORKFLOWS / "ci.yml").read_text()
         assert "requirements-dev.txt" in source
         assert "pytest" in source
+
+
+class TestBatchJobs:
+    """The Cloud Run Jobs the DAGs and the scheduler invoke must exist and start."""
+
+    @pytest.mark.parametrize(
+        "dockerfile", ["Dockerfile.scraper", "Dockerfile.extractor", "Dockerfile.rag"]
+    )
+    def test_entrypoint_module_exists(self, dockerfile):
+        """Regression: CMDs named src.scraper_gcp etc., which moved to src/backend/,
+        so every job died with ModuleNotFoundError at startup."""
+        source = (GCP_DIR / dockerfile).read_text()
+        cmd = next(line for line in source.splitlines() if line.startswith("CMD"))
+        module = re.search(r'"-m", "([\w.]+)"', cmd)
+        assert module, f"{dockerfile}: CMD should run a module with python -m: {cmd}"
+        path = REPO_ROOT / (module.group(1).replace(".", "/") + ".py")
+        assert path.exists(), f"{dockerfile} runs {module.group(1)}, but {path} does not exist"
+
+    def test_every_job_the_dags_run_is_deployed(self):
+        common = (REPO_ROOT / "airflow" / "dags" / "ai50_common.py").read_text()
+        jobs = re.findall(r'_JOB_NAME = "([\w-]+)"', common)
+        deploy = (GCP_DIR / "build_and_deploy.sh").read_text()
+        assert len(jobs) == 3
+        for job in jobs:
+            assert f"deploy_job {job}" in deploy, f"DAGs run {job}, which is never deployed"
+
+    def test_rag_image_name_matches_deploy(self):
+        spec = yaml.safe_load((GCP_DIR / "cloudbuild.rag.yaml").read_text())
+        image = spec["steps"][0]["args"][2]
+        assert image.endswith("/ai50-rag-index-builder")
+        assert "ai50-rag-index-builder:latest" in (GCP_DIR / "build_and_deploy.sh").read_text()
+
+    def test_scheduler_drives_all_three_jobs(self):
+        source = (GCP_DIR / "setup_scheduler.sh").read_text()
+        for job in ("ai50-scraper", "ai50-extractor", "ai50-rag-index-builder"):
+            assert re.search(rf"schedule_run_job\s+\S+\s+{job}\s", source), job
+
+    def test_api_downloads_the_vector_index(self):
+        assert "VECTOR_INDEX_BUCKET=" in (GCP_DIR / "build_and_deploy.sh").read_text()
+
+
+class TestLeastPrivilege:
+    """Roadmap T-5.3: no workload runs as the project-wide Editor default account."""
+
+    @pytest.fixture(scope="class")
+    def deploy(self):
+        return (GCP_DIR / "build_and_deploy.sh").read_text()
+
+    def deploy_blocks(self, deploy):
+        """Each `deploy_job <name>` / `gcloud run deploy <name>` invocation's text."""
+        starts = [
+            m for m in re.finditer(r"^(deploy_job|gcloud run deploy) ([\w-]+)", deploy, re.MULTILINE)
+        ]
+        blocks = {}
+        for start in starts:
+            end = deploy.find("\n\n", start.end())
+            blocks[start.group(2)] = deploy[start.start(): end if end != -1 else None]
+        return blocks
+
+    def test_every_job_and_service_has_its_own_identity(self, deploy):
+        blocks = self.deploy_blocks(deploy)
+        assert set(blocks) >= {"ai50-scraper", "ai50-extractor", "ai50-rag-index-builder",
+                               "ai50-api", "ai50-ui"}
+        for name, block in blocks.items():
+            assert "--service-account=" in block, f"{name} would run as the default compute SA"
+
+    def test_default_compute_account_is_never_used(self):
+        for path in shell_scripts():
+            assert "compute@developer.gserviceaccount.com" not in path.read_text(), path.name
+
+    def test_identities_are_created_by_setup(self, deploy):
+        setup = (GCP_DIR / "setup_gcp.sh").read_text()
+        for sa_id in set(re.findall(r'--service-account="\$\(sa ([\w-]+)\)"', deploy)):
+            assert f"ensure_sa {sa_id} " in setup, f"{sa_id} is used but never created"
+
+    def test_grants_are_bucket_scoped_not_project_wide(self):
+        setup = (GCP_DIR / "setup_gcp.sh").read_text()
+        assert "projects add-iam-policy-binding" not in setup
+
+    def test_ui_gets_no_data_access(self):
+        setup = (GCP_DIR / "setup_gcp.sh").read_text()
+        assert not re.search(r"grant_\w+ .*ai50-ui-sa", setup)
