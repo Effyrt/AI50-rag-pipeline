@@ -58,21 +58,29 @@ with st.sidebar:
         st.error("❌ API unreachable")
         st.caption(f"{API_BASE} — {_detail}")
 
+# The cached fetchers RAISE on failure instead of returning None. st.cache_data caches
+# whatever a function returns, so a returned None was served to every viewer for the
+# full TTL after a single failed call - minutes of "API unreachable" while the API was
+# healthy. A cache hit also skips the function body, so the error text the body used
+# to stash in session_state was never set for new sessions ("unknown error").
+# Exceptions are not cached, so the next rerun retries.
 @st.cache_data(ttl=300)
-def load_companies():
-    """Load the company list from the API.
+def fetch_companies():
+    response = requests.get(f"{API_BASE}/companies", timeout=15)
+    response.raise_for_status()
+    return response.json()
 
-    Returns None on failure so the caller can surface a visible error. This must
-    not fall back to invented data: a fabricated list is indistinguishable from a
+
+def load_companies():
+    """The company list from the API, or (None, error) on failure.
+
+    Must not fall back to invented data: a fabricated list is indistinguishable from a
     real one in the UI.
     """
     try:
-        response = requests.get(f"{API_BASE}/companies", timeout=15)
-        response.raise_for_status()
-        return response.json()
+        return fetch_companies(), None
     except Exception as e:
-        st.session_state["companies_error"] = str(e)
-        return None
+        return None, str(e)
 
 def load_companies_from_seed():
     """Load the company list directly from the seed file.
@@ -102,12 +110,9 @@ def load_companies_from_seed():
     except Exception:
         return None
 
-companies_data = load_companies()
+companies_data, companies_error = load_companies()
 if not companies_data:
-    st.error(
-        f"❌ Could not reach the API at {API_BASE}/companies — "
-        f"{st.session_state.get('companies_error', 'unknown error')}"
-    )
+    st.error(f"❌ Could not reach the API at {API_BASE}/companies — {companies_error}")
     companies_data = load_companies_from_seed()
     if companies_data:
         st.warning(
@@ -158,32 +163,41 @@ if not selected_option or selected_option == "":
 selected_company = selected_option.split(" (")[0]
 
 @st.cache_data(ttl=60)
-def load_comparison(company_name):
-    """Fetch both dashboards for a company from the API.
+def fetch_comparison(company_name):
+    """Fetch both dashboards for a company from the API. Raises on failure.
 
     Always calls the API. Previously a curated set of five companies short-circuited
     to hard-coded markdown before any request was made, so the UI displayed example
     dashboards rather than real pipeline output.
     """
+    response = requests.get(
+        f"{API_BASE}/companies/{company_name}/comparison", timeout=120
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def generate_rag_dashboard(company_name):
+    """Ask the API to generate (and persist) a RAG dashboard. Returns (markdown, error)."""
     try:
-        response = requests.get(
-            f"{API_BASE}/companies/{company_name}/comparison", timeout=120
+        response = requests.post(
+            f"{API_BASE}/dashboard/rag", json={"company_name": company_name}, timeout=300
         )
         response.raise_for_status()
-        return response.json()
+        return response.json()["dashboard"], None
     except Exception as e:
-        st.session_state["comparison_error"] = str(e)
-        return None
+        return None, str(e)
+
 
 st.header(f"📊 {selected_company}")
 st.markdown("---")
 with st.spinner(f"Loading dashboards for {selected_company}..."):
-    comparison_data = load_comparison(selected_company)
+    try:
+        comparison_data, comparison_error = fetch_comparison(selected_company), None
+    except Exception as e:
+        comparison_data, comparison_error = None, str(e)
 if not comparison_data:
-    st.error(
-        f"❌ Could not load dashboards for {selected_company} — "
-        f"{st.session_state.get('comparison_error', 'unknown error')}"
-    )
+    st.error(f"❌ Could not load dashboards for {selected_company} — {comparison_error}")
     st.stop()
 
 col1, col2, col3 = st.columns([1, 1, 0.8])
@@ -191,10 +205,27 @@ with col1:
     st.subheader("📋 Structured Pipeline")
     if comparison_data.get("structured_dashboard"):
         st.markdown(comparison_data["structured_dashboard"])
+    else:
+        st.info(
+            "No structured payload for this company yet. It appears after the "
+            "extractor job has processed the company (Labs 5–6)."
+        )
 with col2:
     st.subheader("🤖 RAG Pipeline")
     if comparison_data.get("rag_dashboard"):
         st.markdown(comparison_data["rag_dashboard"])
+    else:
+        # RAG dashboards are generated on demand and saved by the API, so the first
+        # view of a company has none. Without this button the column stayed empty.
+        st.info("No RAG dashboard has been generated for this company yet.")
+        if st.button("Generate RAG dashboard", key=f"gen_rag_{selected_company}"):
+            with st.spinner("Retrieving context and generating (can take a minute)..."):
+                markdown, error = generate_rag_dashboard(selected_company)
+            if markdown:
+                fetch_comparison.clear()
+                st.markdown(markdown)
+            else:
+                st.error(f"❌ RAG generation failed — {error}")
 with col3:
     st.subheader("📊 Pipeline Status")
     if comparison_data.get("structured_dashboard") and comparison_data.get("rag_dashboard"):

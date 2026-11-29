@@ -20,6 +20,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
+def distance_to_similarity(distance: float) -> float:
+    """Convert Chroma's squared-L2 distance between unit vectors to cosine similarity."""
+    return round(1.0 - float(distance) / 2.0, 6)
+
+
 class RAGPipeline:
     """
     Complete RAG Pipeline for unstructured company data
@@ -211,15 +216,22 @@ class RAGPipeline:
             print(f"Search error: {e}")
             return []
 
-        # Format results
+        # Format results.
+        #
+        # Chroma returns a *distance* (lower is better), which reads backwards to anyone
+        # inspecting retrieval quality as a "score". Both are reported: the raw distance,
+        # and a cosine similarity (higher is better) derived from it. The conversion is
+        # exact here because embeddings are normalised (normalize_embeddings=True above)
+        # and Chroma's default space is squared L2: for unit vectors d = 2 - 2*cos.
         formatted_results = []
-        for doc, score in results:
+        for doc, distance in results:
             formatted_results.append({
                 'content': doc.page_content,
                 'metadata': doc.metadata,
                 'source': doc.metadata.get('source', 'unknown'),
                 'company': doc.metadata.get('company', 'unknown'),
-                'score': float(score)
+                'score': distance_to_similarity(distance),
+                'distance': float(distance),
             })
 
         return formatted_results

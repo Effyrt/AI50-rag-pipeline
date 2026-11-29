@@ -103,9 +103,38 @@ class TestHallucinationDetection:
 
     def test_comma_formatting_still_matches_source(self):
         dashboard = "## Growth Momentum\nRevenue: $458M"
-        assert find_unsupported_claims(dashboard, "raised $458,000,000") != [] or True
-        # The point: identical notation matches regardless of source comma style.
         assert find_unsupported_claims(dashboard, "raised $458M") == []
+
+    @pytest.mark.parametrize(
+        "claim, source",
+        [
+            ("Revenue: $458M", "raised $458,000,000"),
+            ("Valuation: $1.6 billion", "valued at $1.6B"),
+            ("Valuation: $1.6B", "a $1.6 billion valuation"),
+            ("ARR: $11,300,000", "ARR reached $11.3 million"),
+            ("Valuation: $2.5B", "valued at USD 2.5 billion"),
+        ],
+    )
+    def test_equivalent_notations_match(self, claim, source):
+        """The same figure written in a different unit is supported, not invented."""
+        assert find_unsupported_claims(f"## Funding & Investor Profile\n{claim}", source) == []
+
+    def test_different_figure_is_still_flagged(self):
+        dashboard = "## Funding & Investor Profile\nValuation: $1.6B"
+        assert len(find_unsupported_claims(dashboard, "valued at $1.62 billion")) == 1
+
+    def test_not_disclosed_clause_does_not_exempt_the_line(self):
+        """Only the clause saying "Not disclosed" is exempt, not its whole line."""
+        dashboard = "## Funding & Investor Profile\nValuation: $61.5B (ARR: Not disclosed)"
+        assert len(find_unsupported_claims(dashboard, self.SOURCE)) == 1
+
+    def test_semicolon_separated_not_disclosed_clause(self):
+        dashboard = "## Funding & Investor Profile\nValuation: $10B; ARR: Not disclosed"
+        assert len(find_unsupported_claims(dashboard, self.SOURCE)) == 1
+
+    def test_supported_figure_next_to_not_disclosed_passes(self):
+        dashboard = "## Funding & Investor Profile\nRevenue: $458M; Valuation: Not disclosed"
+        assert find_unsupported_claims(dashboard, self.SOURCE) == []
 
 
 class TestDashboardScore:

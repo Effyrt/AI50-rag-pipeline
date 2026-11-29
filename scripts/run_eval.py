@@ -27,48 +27,54 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from src.backend.company_registry import find_company, slugify  # noqa: E402
 from src.backend.evaluator import evaluate_dashboard, to_markdown_rows  # noqa: E402
 
 EVAL_DIR = REPO_ROOT / "data" / "eval"
 
+# Kept as an alias: output folders under data/eval/ are named by slug for readability.
+slug = slugify
 
-def slug(name: str) -> str:
-    return name.lower().replace(" ", "_").replace(".", "").replace("&", "and")
 
-
-def load_source_text(company: str) -> str:
+def load_source_text(company: dict) -> str:
     """Concatenate the scraped clean-text for a company.
 
     The hallucination check needs the source material a dashboard should be grounded
     in. Returns '' when nothing has been scraped, in which case every concrete
     financial figure will be flagged - which is the correct, conservative outcome.
+
+    Reads data/raw/<company_id>/*.txt: the scraper names folders by company_id, not
+    by a slug of the name (which is what this looked for before, so it never found
+    anything). Top level only - runs/ holds archived copies of the same pages.
     """
-    raw_dir = REPO_ROOT / "data" / "raw" / slug(company)
+    raw_dir = REPO_ROOT / "data" / "raw" / company["company_id"]
     if not raw_dir.exists():
         print(f"  ! no scraped text under {raw_dir}; hallucination scoring will be strict")
         return ""
     return "\n".join(
-        p.read_text(errors="ignore") for p in raw_dir.rglob("*.txt")
+        p.read_text(errors="ignore") for p in sorted(raw_dir.glob("*.txt"))
     )
 
 
-def generate_rag(company: str) -> tuple[str, dict]:
+def generate_rag(company: dict) -> tuple[str, dict]:
     from src.backend.rag_pipeline import RAGPipeline
 
     pipeline = RAGPipeline()
     start = time.time()
-    dashboard = pipeline.generate_dashboard(company_name=company, top_k=15)
+    dashboard = pipeline.generate_dashboard(company_name=company["company_name"], top_k=15)
     return dashboard, {"latency_seconds": round(time.time() - start, 2)}
 
 
-def generate_structured(company: str) -> tuple[str, dict]:
+def generate_structured(company: dict) -> tuple[str, dict]:
     from src.backend.api import generate_structured_dashboard_from_payload
     from src.backend.structured_pipeline import load_payload
 
-    payload = load_payload(slug(company))
+    # Payloads are written as data/payloads/<company_id>.json by payload_assembler.py.
+    payload = load_payload(company["company_id"])
     if payload is None:
         raise FileNotFoundError(
-            f"No assembled payload for '{company}'. Run the extractor and "
+            f"No assembled payload for '{company['company_name']}' "
+            f"(data/payloads/{company['company_id']}.json). Run the extractor and "
             f"payload assembler first (Lab 5/6)."
         )
     start = time.time()
@@ -104,12 +110,21 @@ Generated in --dry-run mode; no source data was consulted.
 """
 
 
-def evaluate_company(company: str, dry_run: bool, scorer: str | None) -> list[dict]:
+def evaluate_company(name: str, dry_run: bool, scorer: str | None) -> list[dict]:
+    record = find_company(name)
+    if record is None:
+        if not dry_run:
+            print(f"\n=== {name} ===\n  ✗ not in the Forbes AI 50 seed list; skipped")
+            return []
+        # --dry-run accepts any name so CI can exercise scoring without real data.
+        record = {"company_name": name, "company_id": slugify(name)}
+    company = record["company_name"]
+
     print(f"\n=== {company} ===")
     out_dir = EVAL_DIR / slug(company)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    source_text = load_source_text(company)
+    source_text = load_source_text(record)
     results = []
 
     for method, generator, filename in (
@@ -121,7 +136,7 @@ def evaluate_company(company: str, dry_run: bool, scorer: str | None) -> list[di
             if dry_run:
                 dashboard, observed = PLACEHOLDER_DASHBOARD, {"latency_seconds": 0.0}
             else:
-                dashboard, observed = generator(company)
+                dashboard, observed = generator(record)
         except Exception as exc:  # noqa: BLE001
             print(f"  ✗ {method} failed: {exc}")
             continue

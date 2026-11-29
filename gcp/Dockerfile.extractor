@@ -14,6 +14,6 @@ COPY data/forbes_ai50_seed.json ./data/
 # Set environment variables
 ENV PYTHONUNBUFFERED=1
 
-# Entry point for extraction
-CMD ["python", "-c", "from src.extractor_gcp import main; main()"]
+# Entry point for extraction (module is in src/backend/; see Dockerfile.scraper).
+CMD ["python", "-m", "src.backend.extractor_gcp"]
 

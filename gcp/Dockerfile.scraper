@@ -44,6 +44,8 @@ COPY data/forbes_ai50_seed.json ./data/
 # Set runtime environment
 ENV PYTHONUNBUFFERED=1
 
-# Entry point for scraping
-CMD ["python", "-c", "from src.scraper_gcp import main; main()"]
+# Entry point for scraping. The module lives in src/backend/ (it moved there in the
+# frontend/backend split); the old `from src.scraper_gcp import main` failed with
+# ModuleNotFoundError, so every execution of this job died at startup.
+CMD ["python", "-m", "src.backend.scraper_gcp"]
 

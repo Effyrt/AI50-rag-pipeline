@@ -12,6 +12,7 @@ sys.path.append(str(Path(__file__).parent.parent))
 sys.path.append(str(Path(__file__).parent))
 
 from rag_pipeline import RAGPipeline
+from company_registry import display_name_for
 
 
 def index_all_companies():
@@ -23,13 +24,15 @@ def index_all_companies():
     
     # Initialize RAG pipeline
     print("\n1. Initializing RAG pipeline...")
-    rag = RAGPipeline()
+    rag = RAGPipeline(vector_db_path=str(Path(__file__).resolve().parents[2] / "data" / "vector_db"))
     print(f"   Current DB stats: {rag.get_stats()}")
     
     # Find all company folders 
-    project_root = Path(__file__).parent.parent
+    # parents[2] is the repo root (src/backend/<this file>). This was parent.parent,
+    # i.e. src/, so it looked for src/data/raw - which does not exist - and crashed.
+    project_root = Path(__file__).resolve().parents[2]
     raw_data_dir = project_root / "data" / "raw"
-    company_folders = [f for f in raw_data_dir.iterdir() if f.is_dir()]
+    company_folders = sorted(f for f in raw_data_dir.iterdir() if f.is_dir())
     
     print(f"\n2. Found {len(company_folders)} company folders")
     
@@ -41,7 +44,11 @@ def index_all_companies():
     failed = 0
     
     for i, company_folder in enumerate(company_folders, 1):
-        company_name = company_folder.name.replace('_', ' ').title()
+        # Folders are named by company_id (a UUID). Index under the seed's canonical
+        # name: retrieval filters on it with an exact match, and title-casing the
+        # folder name produced keys like 'Cb8D08Ba-1Dbb-...' or 'Openai' that no
+        # query could ever match.
+        company_name = display_name_for(company_folder.name)
         
         print(f"\n[{i}/{len(company_folders)}] {company_name}")
         

@@ -48,6 +48,49 @@ MONEY_PATTERN = re.compile(
 
 NOT_DISCLOSED = "not disclosed"
 
+# Amounts in source text: "$1.6B", "$11,300,000", "USD 2.5 billion", "1.6 billion".
+# A bare number with neither a currency marker nor a scale word is ignored as noise.
+_SCALES = {
+    "k": 1e3, "thousand": 1e3,
+    "m": 1e6, "mn": 1e6, "million": 1e6,
+    "b": 1e9, "bn": 1e9, "billion": 1e9,
+    "t": 1e12, "trillion": 1e12,
+}
+_SOURCE_AMOUNT = re.compile(
+    r"(?P<cur>\$|usd\s?|us\$)?\s?(?P<num>\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?P<scale>thousand|million|billion|trillion|mn|bn|[kmbt])?\b",
+    re.IGNORECASE,
+)
+# Clause boundaries within one dashboard line. A line such as
+# "Valuation: $61.5B (ARR: Not disclosed)" holds two claims; only the clause that says
+# "Not disclosed" is exempt.
+_CLAUSE_SPLIT = re.compile(r"[;|()\[\]]")
+
+
+def parse_amount(text: str) -> float | None:
+    """USD value of one amount string such as "$1.6B" or "$11,300,000"."""
+    match = _SOURCE_AMOUNT.search(text)
+    if not match:
+        return None
+    value = float(match.group("num").replace(",", ""))
+    scale = (match.group("scale") or "").lower()
+    return value * _SCALES.get(scale, 1.0)
+
+
+def source_amounts(source_text: str) -> list[float]:
+    """Every monetary amount stated in the source text, normalised to USD."""
+    amounts = []
+    for match in _SOURCE_AMOUNT.finditer(source_text):
+        if not (match.group("cur") or match.group("scale")):
+            continue
+        value = float(match.group("num").replace(",", ""))
+        amounts.append(value * _SCALES.get((match.group("scale") or "").lower(), 1.0))
+    return amounts
+
+
+def _supported(value: float, known: list[float], rel_tol: float = 1e-3) -> bool:
+    return any(abs(value - k) <= rel_tol * max(abs(value), abs(k)) for k in known)
+
 
 def extract_sections(dashboard: str) -> list[str]:
     """Return the level-2 headings of a dashboard, in document order."""
@@ -113,22 +156,29 @@ def score_provenance(dashboard: str) -> tuple[int, list[str]]:
 def find_unsupported_claims(dashboard: str, source_text: str) -> list[str]:
     """Return unverifiable financial claims not supported by the source text.
 
-    A line is flagged when it mentions a forbidden metric (ARR, MRR, valuation,
-    revenue) alongside a concrete monetary amount that does not appear in the source
-    text. Lines that say "Not disclosed." are never flagged - that is the correct
-    behaviour, not a hallucination.
+    A clause is flagged when it mentions a forbidden metric (ARR, MRR, valuation,
+    revenue) alongside a concrete monetary amount whose value does not appear in the
+    source text. A clause that says "Not disclosed." is never flagged - that is the
+    correct behaviour, not a hallucination.
+
+    Two earlier flaws:
+    - the whole line was exempted when any part of it said "Not disclosed", so
+      "Valuation: $61.5B (ARR Not disclosed)" passed unchecked;
+    - amounts were compared as strings, so "$1.6 billion" was flagged against a source
+      saying "$1.6B", and "$458M" against "$458,000,000". Values are now compared
+      numerically after normalising K/M/B/T and thousand/million/billion/trillion.
     """
     flagged: list[str] = []
-    normalised_source = re.sub(r"[\s,]", "", source_text.lower())
+    known = source_amounts(source_text)
 
     for line in dashboard.splitlines():
-        if NOT_DISCLOSED in line.lower():
-            continue
-        if not any(re.search(p, line, re.IGNORECASE) for _, p in UNVERIFIABLE_CLAIM_PATTERNS):
-            continue
-        for amount in MONEY_PATTERN.findall(line):
-            needle = re.sub(r"[\s,$]", "", amount.lower())
-            if needle and needle not in normalised_source:
+        for clause in _CLAUSE_SPLIT.split(line):
+            if NOT_DISCLOSED in clause.lower():
+                continue
+            if not any(re.search(p, clause, re.IGNORECASE) for _, p in UNVERIFIABLE_CLAIM_PATTERNS):
+                continue
+            amounts = [parse_amount(a) for a in MONEY_PATTERN.findall(clause)]
+            if any(v is not None and not _supported(v, known) for v in amounts):
                 flagged.append(line.strip())
                 break
 

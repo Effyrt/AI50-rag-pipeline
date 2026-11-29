@@ -8,6 +8,7 @@ from pydantic import BaseModel
 from typing import Dict, Optional, List
 import json
 import os
+import threading
 from pathlib import Path
 from datetime import datetime
 
@@ -21,7 +22,7 @@ from datetime import datetime
 # it pulls in langchain, chromadb and sentence-transformers and downloads an embedding
 # model on first construction. Serving /companies or /dashboard/structured needs none
 # of that, and neither does the test suite.
-from .structured_pipeline import load_payload
+from . import company_registry
 
 # Initialize FastAPI
 app = FastAPI(
@@ -96,10 +97,55 @@ def get_rag_pipeline():
     """
     global rag_pipeline
     if rag_pipeline is None:
-        from .rag_pipeline import RAGPipeline
+        # Sync endpoints run in a thread pool, so two first requests can arrive together;
+        # without the lock both would download the index into the same directory.
+        with _rag_init_lock:
+            if rag_pipeline is None:
+                from .rag_pipeline import RAGPipeline
 
-        rag_pipeline = RAGPipeline()
+                hydrate_vector_index(VECTOR_DB_PATH)
+                rag_pipeline = RAGPipeline(vector_db_path=str(VECTOR_DB_PATH))
     return rag_pipeline
+
+
+_rag_init_lock = threading.Lock()
+
+
+# The RAG index builder job uploads the Chroma store to gs://<bucket>/vector_index/.
+# A Cloud Run instance starts with an empty disk, so without this the deployed API
+# would answer every RAG request from an empty index.
+VECTOR_DB_PATH = Path(os.getenv("VECTOR_DB_PATH", "data/vector_db"))
+
+
+def hydrate_vector_index(local_dir: Path) -> int:
+    """Download the vector index from GCS when configured and not already present.
+
+    Configured by VECTOR_INDEX_BUCKET (and optionally VECTOR_INDEX_PREFIX, default
+    "vector_index"). Returns the number of files downloaded; 0 when unconfigured or
+    when a local index already exists, so local development is unaffected.
+    """
+    bucket_name = os.getenv("VECTOR_INDEX_BUCKET")
+    if not bucket_name:
+        return 0
+    if local_dir.exists() and any(local_dir.iterdir()):
+        return 0
+
+    client = get_gcs_client()
+    if client is None:
+        print("[api] VECTOR_INDEX_BUCKET set but GCS is unavailable; RAG index will be empty")
+        return 0
+
+    prefix = os.getenv("VECTOR_INDEX_PREFIX", "vector_index").strip("/") + "/"
+    downloaded = 0
+    for blob in client.bucket(bucket_name).list_blobs(prefix=prefix):
+        if blob.name.endswith("/"):
+            continue
+        target = local_dir / blob.name[len(prefix):]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        blob.download_to_filename(str(target))
+        downloaded += 1
+    print(f"[api] hydrated vector index: {downloaded} files from gs://{bucket_name}/{prefix}")
+    return downloaded
 
 
 # ============================================================
@@ -145,7 +191,10 @@ class SearchHit(BaseModel):
     content: str
     company: str
     source: str
+    # Cosine similarity: higher is a better match (1.0 = identical direction).
     score: Optional[float] = None
+    # Raw distance from the vector store: lower is a better match.
+    distance: Optional[float] = None
 
 class SearchResponse(BaseModel):
     query: str
@@ -203,47 +252,98 @@ def load_from_gcs(blob_path: str) -> Optional[str]:
         return None
 
 
+# Where structured data lives, in preference order.
+#
+# The assembled payload (Lab 6) is preferred because it is what the dashboard prompt is
+# specified against (Lab 8). The extractor's raw output is accepted as a fallback: it
+# carries the same records under "company" rather than "company_record", and
+# generate_structured_dashboard_from_payload reads either.
+#
+# Paths match what the batch jobs actually write: extractor_gcp.py uploads
+# <company_id>.json and payloads/<company_id>.json to the root of the structured
+# bucket. The API previously read structured/payloads/<id>.json, an object nothing
+# writes, so the deployed API never found structured data.
+STRUCTURED_GCS_PATHS = ("payloads/{id}.json", "{id}.json")
+STRUCTURED_LOCAL_PATHS = ("data/payloads/{id}.json", "data/structured/{id}.json")
+
+
 def structured_data_exists(company_id: str) -> bool:
-    """Check if structured data exists (prioritize local files for performance)"""
-    # Check local file first (much faster)
-    try:
-        local_path = Path(f"data/structured/{company_id}.json")
-        if local_path.exists():
+    """True if any structured representation exists for this company_id."""
+    if not company_id:
+        return False
+    for template in STRUCTURED_LOCAL_PATHS:
+        if Path(template.format(id=company_id)).exists():
             return True
-    except Exception:
-        pass
 
-    # Only check GCS if local file doesn't exist
+    client = get_gcs_client()
+    if client is None or not os.getenv("GCS_BUCKET_NAME"):
+        return False
     try:
-        client = get_gcs_client()
-        if client:
-            bucket = client.bucket(BUCKET_NAME)
-            blob = bucket.blob(f"structured/payloads/{company_id}.json")
-            if blob.exists():
-                return True
-    except Exception:
-        pass
-
-    return False
+        bucket = client.bucket(BUCKET_NAME)
+        return any(
+            bucket.blob(template.format(id=company_id)).exists()
+            for template in STRUCTURED_GCS_PATHS
+        )
+    except Exception as e:
+        print(f"Error checking GCS structured data for {company_id}: {e}")
+        return False
 
 
 def load_structured_data(company_id: str) -> Optional[str]:
-    """Load structured data from GCS or local fallback"""
-    # Try GCS first
-    gcs_data = load_from_gcs(f"structured/payloads/{company_id}.json")
-    if gcs_data:
-        return gcs_data
+    """Load structured data for a company_id: GCS when configured, then local disk."""
+    if not company_id:
+        return None
+    if os.getenv("GCS_BUCKET_NAME"):
+        for template in STRUCTURED_GCS_PATHS:
+            data = load_from_gcs(template.format(id=company_id))
+            if data:
+                return data
 
-    # Fallback to local file
-    try:
-        local_path = Path(f"data/structured/{company_id}.json")
+    for template in STRUCTURED_LOCAL_PATHS:
+        local_path = Path(template.format(id=company_id))
         if local_path.exists():
-            with open(local_path, 'r', encoding='utf-8') as f:
-                return f.read()
-    except Exception as e:
-        print(f"Error loading local structured data for {company_id}: {e}")
-
+            try:
+                return local_path.read_text(encoding="utf-8")
+            except Exception as e:
+                print(f"Error reading {local_path}: {e}")
     return None
+
+
+def save_rag_dashboard(company_name: str, dashboard: str) -> None:
+    """Persist a generated RAG dashboard where load_rag_data() will find it.
+
+    Nothing wrote these files before, so the comparison view's RAG column was empty
+    for every company. Writes to GCS when configured (Cloud Run disks are ephemeral)
+    and always to local disk. Failures are logged, not raised: the caller already has
+    the dashboard to return.
+    """
+    filename = company_registry.slugify(company_name)
+    if os.getenv("GCS_BUCKET_NAME"):
+        client = get_gcs_client()
+        if client is not None:
+            try:
+                client.bucket(BUCKET_NAME).blob(f"rag/dashboards/{filename}.md").upload_from_string(
+                    dashboard, content_type="text/markdown"
+                )
+            except Exception as e:
+                print(f"Error saving RAG dashboard to GCS for {company_name}: {e}")
+    try:
+        local_path = Path(f"data/rag/{filename}_dashboard.md")
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        local_path.write_text(dashboard, encoding="utf-8")
+    except Exception as e:
+        print(f"Error saving RAG dashboard locally for {company_name}: {e}")
+
+
+def resolve_company(company_name: str) -> Dict:
+    """Seed record for a company name (or id/slug), or 404."""
+    company = company_registry.find_company(company_name, seed=get_companies_from_seed())
+    if not company:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Company '{company_name}' not found in the Forbes AI 50 seed list",
+        )
+    return company
 
 
 def load_rag_data(company_name: str) -> Optional[str]:
@@ -385,9 +485,13 @@ def rag_search(q: str, company: Optional[str] = None, k: int = 5):
     if k < 1 or k > 50:
         raise HTTPException(status_code=422, detail="Parameter 'k' must be between 1 and 50")
 
+    # The index stores the seed's canonical name, and the filter is an exact match, so
+    # "openai" or "OPENAI" must be resolved to "OpenAI" or it silently returns nothing.
+    company_filter = resolve_company(company)["company_name"] if company else None
+
     try:
         rag = get_rag_pipeline()
-        results = rag.search(query=q, company_name=company, k=k)
+        results = rag.search(query=q, company_name=company_filter, k=k)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Retrieval error: {str(e)}")
 
@@ -397,13 +501,14 @@ def rag_search(q: str, company: Optional[str] = None, k: int = 5):
             company=r.get("company", "unknown"),
             source=r.get("source", "unknown"),
             score=r.get("score"),
+            distance=r.get("distance"),
         )
         for r in results
     ]
 
     return SearchResponse(
         query=q,
-        company=company,
+        company=company_filter,
         k=k,
         hit_count=len(hits),
         hits=hits,
@@ -421,28 +526,29 @@ def generate_rag_dashboard(request: DashboardRequest):
     Returns:
         Generated dashboard in markdown format
     """
+    company_name = resolve_company(request.company_name)["company_name"]
+
     try:
         rag = get_rag_pipeline()
-        
-        # Generate dashboard
         dashboard = rag.generate_dashboard(
-            company_name=request.company_name,
+            company_name=company_name,
             top_k=request.top_k
         )
-        
-        return DashboardResponse(
-            company_name=request.company_name,
-            pipeline="RAG (Unstructured)",
-            dashboard=dashboard,
-            generated_at=datetime.now().isoformat(),
-            retrieved_chunks=request.top_k
-        )
-    
     except Exception as e:
         raise HTTPException(
-            status_code=500, 
+            status_code=500,
             detail=f"Dashboard generation error: {str(e)}"
         )
+
+    save_rag_dashboard(company_name, dashboard)
+
+    return DashboardResponse(
+        company_name=company_name,
+        pipeline="RAG (Unstructured)",
+        dashboard=dashboard,
+        generated_at=datetime.now().isoformat(),
+        retrieved_chunks=request.top_k
+    )
 
 
 # ============================================================
@@ -460,18 +566,19 @@ def generate_structured_dashboard(request: DashboardRequest):
     Returns:
         Generated dashboard in markdown format
     """
-    company_id = request.company_name.lower().replace(' ', '_').replace('.', '').replace('&', 'and')
+    # Structured files are keyed by the seed's company_id (a UUID), not by a slug of
+    # the name. This previously looked for "anthropic.json", which nothing writes, so
+    # every real company returned 404.
+    company = resolve_company(request.company_name)
+    company_id = company["company_id"]
 
-    # Resolve through the shared loader so local development works without GCS.
-    # (This previously called load_from_gcs() directly, so a local run could never
-    # serve a structured dashboard.)
     payload_json = load_structured_data(company_id)
 
     if not payload_json:
         raise HTTPException(
             status_code=404,
             detail=(
-                f"Structured data not found for '{request.company_name}'. "
+                f"Structured data not found for '{company['company_name']}'. "
                 f"Looked for {company_id}.json in {describe_data_source()}."
             )
         )
@@ -496,7 +603,7 @@ def generate_structured_dashboard(request: DashboardRequest):
         )
 
     return DashboardResponse(
-        company_name=request.company_name,
+        company_name=company["company_name"],
         pipeline="Structured",
         dashboard=dashboard,
         generated_at=datetime.now().isoformat()
@@ -677,14 +784,13 @@ def generate_structured_dashboard_from_payload(payload: Dict) -> str:
 @app.get("/companies/{company_name}/comparison", response_model=ComparisonResponse)
 def get_company_comparison(company_name: str):
     """Get comparison of both structured and RAG dashboards for a company"""
-    try:
-        # Find company by name to get the correct UUID company_id
-        companies_data = get_companies_from_seed()
-        company_data = next((c for c in companies_data if c.get('company_name') == company_name), None)
-        if not company_data:
-            raise HTTPException(status_code=404, detail=f"Company {company_name} not found")
+    # Resolved before the try block so an unknown company stays a 404 rather than
+    # being re-raised as a 500 by the handler below.
+    company_data = resolve_company(company_name)
+    company_id = company_data.get('company_id', '')
+    company_name = company_data['company_name']
 
-        company_id = company_data.get('company_id', '')
+    try:
 
         # Load structured dashboard
         structured_dashboard = None
