@@ -10,9 +10,10 @@ airflow/dags/ is uploaded and the src/backend package never ships. Fifty concurr
 Playwright browsers would also have exhausted the worker.
 
 Tasks (per Lab 2):
-    load_company_list    -> read the seed list, publish names and count
-    scrape_company_pages -> Cloud Run Job: ai50-scraper (one task per company)
-    store_raw_to_cloud   -> verify raw objects landed in GCS, per company
+    load_company_list    -> read the seed list, publish ids, names and count
+    scrape_company_pages -> Cloud Run Job: ai50-scraper (one task per company), writing
+                            <company_id>/... plus <company_id>/runs/full_<ds>/
+    store_raw_to_cloud   -> verify each company's run manifest landed in GCS
     build_rag_index      -> Cloud Run Job: ai50-rag-index-builder
     generate_report      -> summarise the run
 """
@@ -33,11 +34,13 @@ from ai50_common import (
     GCP_PROJECT_ID,
     GCP_REGION,
     RAG_INDEX_JOB_NAME,
-    RAW_BUCKET,
     SCRAPER_JOB_NAME,
-    company_slug,
+    connect_gcs,
     load_company_list,
+    verify_run,
 )
+
+RUN_ID_TEMPLATE = "full_{{ ds }}"
 
 DEFAULT_ARGS = {
     "owner": "airflow",
@@ -50,37 +53,22 @@ DEFAULT_ARGS = {
 
 
 def store_raw_to_cloud(**context) -> dict:
-    """Verify the scraper wrote raw objects to GCS, logging per company.
+    """Verify the scraper published each company, logging per company.
 
     The Cloud Run scraper writes straight to GCS, so this task confirms the outcome
-    rather than copying anything. Per-company results are logged so a partial run is
-    visible instead of silently passing.
+    rather than copying anything. It reads the run manifest the scraper writes for
+    every company it attempts, keyed by company_id, and fails the task when too many
+    companies failed (see ai50_common.verify_run).
     """
-    names = context["ti"].xcom_pull(key="company_names", task_ids="load_company_list") or []
+    companies = context["ti"].xcom_pull(key="companies", task_ids="load_company_list") or []
+    run_id = f"full_{context['ds']}"
 
-    try:
-        from airflow.providers.google.cloud.hooks.gcs import GCSHook
+    hook = connect_gcs()
+    if hook is None:
+        print("Skipping verification: no GCS access from this Airflow environment")
+        return {"run_id": run_id, "succeeded": 0, "failed": 0, "skipped": True}
 
-        hook = GCSHook()
-    except Exception as exc:  # noqa: BLE001
-        print(f"GCS unavailable ({exc}); skipping verification")
-        return {"verified": 0, "missing": len(names), "skipped": True}
-
-    verified, missing = [], []
-    for name in names:
-        objects = hook.list(bucket_name=RAW_BUCKET, prefix=f"raw/{company_slug(name)}/")
-        if objects:
-            verified.append(name)
-            print(f"  ✓ {name}: {len(objects)} objects")
-        else:
-            missing.append(name)
-            print(f"  ✗ {name}: no raw objects found")
-
-    print(f"\nVerified {len(verified)}/{len(names)} companies; {len(missing)} missing")
-    if missing:
-        print(f"Missing: {', '.join(missing)}")
-
-    return {"verified": len(verified), "missing": len(missing), "missing_names": missing}
+    return verify_run(hook, companies, run_id)
 
 
 def generate_report(**context) -> None:
@@ -92,8 +80,11 @@ def generate_report(**context) -> None:
     print("FULL INGEST COMPLETE")
     print("=" * 60)
     print(f"Companies in seed: {count}")
-    print(f"Verified in GCS:   {result.get('verified', 'unknown')}")
-    print(f"Missing:           {result.get('missing', 'unknown')}")
+    print(f"Run:               {result.get('run_id', 'unknown')}")
+    print(f"Succeeded:         {result.get('succeeded', 'unknown')}")
+    print(f"Failed:            {result.get('failed', 'unknown')}")
+    if result.get("skipped"):
+        print("(verification skipped: no GCS access)")
 
 
 with DAG(
@@ -122,6 +113,7 @@ with DAG(
                     "env": [
                         {"name": "GCP_PROJECT_ID", "value": GCP_PROJECT_ID},
                         {"name": "RUN_MODE", "value": "full"},
+                        {"name": "RUN_ID", "value": RUN_ID_TEMPLATE},
                     ]
                 }
             ]

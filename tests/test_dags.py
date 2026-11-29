@@ -241,3 +241,104 @@ def test_heavy_work_is_delegated_to_cloud_run(filename):
         f"{filename} does not delegate to Cloud Run; heavy work would run in-process "
         f"on the Airflow worker"
     )
+
+
+# ── Run verification (ai50_common.verify_run) ──────────────────────────────────────
+#
+# These exercise the real verification code against a fake GCS hook. Airflow itself is
+# not installed in the unit-test environment, so the one Airflow symbol verify_run uses
+# (AirflowException) is provided by a stub module.
+
+import json  # noqa: E402
+import sys  # noqa: E402
+import types  # noqa: E402
+
+
+@pytest.fixture
+def common(monkeypatch):
+    class AirflowException(Exception):
+        pass
+
+    airflow = types.ModuleType("airflow")
+    exceptions = types.ModuleType("airflow.exceptions")
+    exceptions.AirflowException = AirflowException
+    airflow.exceptions = exceptions
+    monkeypatch.setitem(sys.modules, "airflow", airflow)
+    monkeypatch.setitem(sys.modules, "airflow.exceptions", exceptions)
+    monkeypatch.syspath_prepend(str(DAG_DIR))
+    sys.modules.pop("ai50_common", None)
+    import ai50_common
+
+    yield ai50_common
+    sys.modules.pop("ai50_common", None)
+
+
+class FakeHook:
+    def __init__(self, objects: dict[str, str]):
+        self.objects = objects
+
+    def exists(self, bucket_name, object_name):
+        return object_name in self.objects
+
+    def download(self, bucket_name, object_name):
+        return self.objects[object_name].encode()
+
+
+def manifest(changed=(), unchanged=(), failed=()):
+    return json.dumps({"changed": list(changed), "unchanged": list(unchanged), "failed": list(failed)})
+
+
+COMPANIES = [{"company_id": f"uuid-{i}", "company_name": f"Co{i}"} for i in range(4)]
+
+
+def test_verify_run_reads_manifests_by_company_id(common):
+    """Regression: verification looked under raw/<slug>/ and found nothing, ever."""
+    run = "daily_2026-11-28"
+    hook = FakeHook({
+        common.run_manifest_object("uuid-0", run): manifest(changed=["careers"]),
+        common.run_manifest_object("uuid-1", run): manifest(unchanged=["about", "blog"]),
+        common.run_manifest_object("uuid-2", run): manifest(failed=["about", "careers", "blog"]),
+        # uuid-3: no manifest - the scraper never reached it
+    })
+    result = common.verify_run(hook, COMPANIES, run)
+    assert result["succeeded"] == 2
+    assert result["failed_names"] == ["Co2", "Co3"]
+    assert result["pages_changed"] == 1 and result["pages_unchanged"] == 2
+
+
+def test_verify_run_fails_the_task_past_the_threshold(common):
+    """A run where most companies failed must not show green."""
+    with pytest.raises(sys.modules["airflow.exceptions"].AirflowException, match="threshold"):
+        common.verify_run(FakeHook({}), COMPANIES, "daily_2026-11-28")
+
+
+def test_connect_gcs_skips_when_credentials_missing(common, monkeypatch):
+    """The credential error surfaces on first use, not on GCSHook(); it must be caught."""
+    class Hook:
+        def exists(self, **_):
+            raise RuntimeError("DefaultCredentialsError: no credentials")
+
+    gcs = types.ModuleType("airflow.providers.google.cloud.hooks.gcs")
+    gcs.GCSHook = Hook
+    for name in ("airflow.providers", "airflow.providers.google",
+                 "airflow.providers.google.cloud", "airflow.providers.google.cloud.hooks"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "airflow.providers.google.cloud.hooks.gcs", gcs)
+    assert common.connect_gcs() is None
+
+
+@pytest.mark.parametrize(
+    "filename, run_id",
+    [("ai50_full_ingest_dag.py", "full_{{ ds }}"), ("ai50_daily_refresh_dag.py", "daily_{{ ds }}")],
+)
+def test_scraper_is_told_which_run_folder_to_write(filename, run_id):
+    """Verification reads runs/<run_id>/; the scraper must be passed the same id."""
+    source = (DAG_DIR / filename).read_text()
+    assert '"RUN_ID"' in source
+    assert run_id in source
+
+
+@pytest.mark.parametrize("filename", ["ai50_full_ingest_dag.py", "ai50_daily_refresh_dag.py"])
+def test_dags_do_not_look_under_slug_prefixes(filename):
+    source = (DAG_DIR / filename).read_text()
+    assert 'f"raw/' not in source and "company_slug(" not in source

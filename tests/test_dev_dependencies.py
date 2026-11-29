@@ -22,7 +22,8 @@ IMPORT_TO_DISTRIBUTION = {
 }
 
 # Provided by the test runner itself or by the repo, so not declared as dependencies.
-NOT_DEPENDENCIES = {"src", "tests", "conftest"}
+# ai50_common is the repo's shared DAG helper module (airflow/dags/ai50_common.py).
+NOT_DEPENDENCIES = {"src", "tests", "conftest", "ai50_common"}
 
 
 def declared_distributions() -> set[str]:

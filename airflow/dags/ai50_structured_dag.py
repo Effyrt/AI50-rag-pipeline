@@ -1,16 +1,13 @@
 """AI50 manual pipeline DAG.
 
-Hybrid DAG that runs the scraper in Cloud Run Jobs (for web scraping)
-and the extractor in Cloud Functions (for API calls to OpenAI).
-Each component processes all Forbes AI 50 companies.
+Runs a full scrape and then extraction for all Forbes AI 50 companies, both as Cloud
+Run Jobs. (An earlier docstring said the extractor ran in Cloud Functions; it never
+did, and the Cloud Functions operator it imported was unused.)
 """
 from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.providers.google.cloud.operators.cloud_run import (
     CloudRunExecuteJobOperator,
-)
-from airflow.providers.google.cloud.operators.functions import (
-    CloudFunctionInvokeFunctionOperator,
 )
 
 GCP_PROJECT_ID = "gen-lang-client-0653324487"
@@ -32,7 +29,7 @@ with DAG(
     default_args=DEFAULT_ARGS,
     description="Manually trigger to run scraping + extraction for all 50 companies",
     start_date=datetime(2025, 11, 7),
-    schedule_interval=None,
+    schedule=None,
     catchup=False,
     tags=["ai50", "manual", "scrape", "extract"],
 ) as dag:

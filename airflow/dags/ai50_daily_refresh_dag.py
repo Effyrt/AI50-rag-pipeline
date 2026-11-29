@@ -1,8 +1,11 @@
 """AI50 daily refresh DAG (Lab 3).
 
 Re-scrapes the key pages (About, Careers, Blog) for all Forbes AI 50 companies and
-refreshes downstream artifacts. Runs into a dated per-run subfolder so the full-load
-run is never overwritten.
+refreshes downstream artifacts. Each run gets its own subfolder,
+<company_id>/runs/daily_<ds>/, holding a manifest of every page checked and copies of
+the pages that changed. Only changed pages replace the current versions, so the
+full-load output is never overwritten with identical content, and the extractor skips
+companies with nothing new (no LLM cost on a quiet day).
 
 Execution model: the heavy work runs in Cloud Run Jobs, not in the Airflow worker.
 An earlier version imported the scraper and RAG pipeline directly and ran 50 Playwright
@@ -14,11 +17,12 @@ need a daily cadence, pause the DAG in the Airflow UI rather than editing this s
 the definition itself is a graded requirement.
 
 Tasks:
-    load_company_list    -> read the seed list, publish names and count
-    refresh_key_pages    -> Cloud Run Job: ai50-scraper in delta mode
-    extract_structured   -> Cloud Run Job: ai50-extractor
+    load_company_list    -> read the seed list, publish ids, names and count
+    refresh_key_pages    -> Cloud Run Job: ai50-scraper, RUN_MODE=daily (delta)
+    extract_structured   -> Cloud Run Job: ai50-extractor, changed companies only;
+                            writes payloads/<company_id>.json (Lab 11)
     update_vector_db     -> Cloud Run Job: ai50-rag-index-builder
-    log_completion       -> per-company success/failure summary
+    log_completion       -> per-company success/failure from the run manifests
 """
 from __future__ import annotations
 
@@ -39,10 +43,10 @@ from ai50_common import (
     GCP_PROJECT_ID,
     GCP_REGION,
     RAG_INDEX_JOB_NAME,
-    RAW_BUCKET,
     SCRAPER_JOB_NAME,
-    company_slug,
+    connect_gcs,
     load_company_list,
+    verify_run,
 )
 
 # Lab 3: refresh only the pages that change often.
@@ -61,39 +65,21 @@ DEFAULT_ARGS = {
 def log_completion(**context) -> dict:
     """Log per-company refresh success or failure (Lab 3 requirement).
 
-    Checks for objects under this run's dated prefix, so a company that silently
-    failed to refresh shows up as a failure rather than being assumed successful.
+    Reads the run manifest the scraper writes for every company it attempts under
+    <company_id>/runs/daily_<ds>/. A company with no manifest, or whose pages all
+    failed, is reported as a failure rather than assumed successful; "unchanged" is a
+    success - the page was fetched and found identical.
     """
-    names = context["ti"].xcom_pull(key="company_names", task_ids="load_company_list") or []
-    run_date = context["ds"]
+    companies = context["ti"].xcom_pull(key="companies", task_ids="load_company_list") or []
+    run_id = f"daily_{context['ds']}"
 
-    try:
-        from airflow.providers.google.cloud.hooks.gcs import GCSHook
+    hook = connect_gcs()
+    if hook is None:
+        print("Cannot verify refresh: no GCS access from this Airflow environment")
+        return {"run_id": run_id, "succeeded": 0, "failed": 0, "skipped": True}
 
-        hook = GCSHook()
-    except Exception as exc:  # noqa: BLE001
-        print(f"GCS unavailable ({exc}); cannot verify refresh")
-        return {"succeeded": 0, "failed": len(names), "skipped": True}
-
-    succeeded, failed = [], []
-    for name in names:
-        prefix = f"raw/{company_slug(name)}/daily_{run_date}/"
-        if hook.list(bucket_name=RAW_BUCKET, prefix=prefix):
-            succeeded.append(name)
-            print(f"  ✓ {name}")
-        else:
-            failed.append(name)
-            print(f"  ✗ {name}: nothing written under {prefix}")
-
-    print("=" * 60)
-    print(f"DAILY REFRESH COMPLETE — {run_date}")
-    print("=" * 60)
-    print(f"✓ Succeeded: {len(succeeded)}/{len(names)}")
-    print(f"✗ Failed:    {len(failed)}/{len(names)}")
-    if failed:
-        print(f"Failed companies: {', '.join(failed)}")
-
-    return {"succeeded": len(succeeded), "failed": len(failed), "failed_names": failed}
+    print(f"DAILY REFRESH — {run_id}")
+    return verify_run(hook, companies, run_id)
 
 
 with DAG(

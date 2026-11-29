@@ -13,6 +13,8 @@ sys.path.append(str(Path(__file__).parent))
 
 from google.cloud import storage
 from rag_pipeline import RAGPipeline
+from company_registry import display_name_for
+from raw_store import is_current_page_text
 import json
 from datetime import datetime
 
@@ -27,11 +29,14 @@ def download_from_gcs(bucket_name: str, local_dir: Path):
     downloaded_files = 0
     downloaded_dirs = set()
 
-    # Download all files from company folders (exclude root-level files like forbes_ai50_seed.json)
+    # Download only each company's current clean text: <company_id>/<page>.txt.
+    # Skipped: root-level objects (the seed), HTML, per-run archives under
+    # <company_id>/runs/ (older copies of the same pages, which would be indexed twice),
+    # and vector_index/ - the previous index this job uploaded, which was being
+    # downloaded and then reported as a company folder that failed to index.
     blobs = bucket.list_blobs()
     for blob in blobs:
-        # Skip root-level files and directories
-        if '/' not in blob.name or blob.name.endswith('/') or blob.name == 'forbes_ai50_seed.json':
+        if not is_current_page_text(blob.name):
             continue
 
         # Create local directory structure
@@ -78,7 +83,8 @@ def main():
     print("="*60)
 
     # Get environment variables
-    gcs_bucket = os.getenv("GCS_BUCKET", "gen-lang-client-0653324487-raw-data")
+    project_id = os.getenv("GCP_PROJECT_ID", "gen-lang-client-0653324487")
+    gcs_bucket = os.getenv("GCS_BUCKET", f"{project_id}-raw-data")
 
     print(f"GCS Bucket: {gcs_bucket}")
 
@@ -102,12 +108,15 @@ def main():
             # Step 2: Run indexing
             print("\n2. Running RAG indexing...")
 
-            # Initialize RAG pipeline
-            rag = RAGPipeline()
+            # Build the index inside the temp dir, where step 3 uploads it from. This
+            # previously used the default ("data/vector_db" under the working
+            # directory) while uploading from temp_path/data/vector_db, so every run
+            # ended with "Vector database not found" and exit code 1.
+            rag = RAGPipeline(vector_db_path=str(data_dir / "vector_db"))
             print(f"   Current DB stats: {rag.get_stats()}")
 
             # Find all company folders (they are directly in data_dir, not in a raw subdirectory)
-            company_folders = [f for f in data_dir.iterdir() if f.is_dir() and f.name != 'vector_db']
+            company_folders = sorted(f for f in data_dir.iterdir() if f.is_dir() and f.name != 'vector_db')
 
             print(f"\n   Found {len(company_folders)} company folders")
 
@@ -119,7 +128,11 @@ def main():
             failed = 0
 
             for i, company_folder in enumerate(company_folders, 1):
-                company_name = company_folder.name.replace('_', ' ').title()
+                # Folders are named by company_id (a UUID). Index under the seed's canonical
+                # name: retrieval filters on it with an exact match, and title-casing the
+                # folder name produced keys like 'Cb8D08Ba-1Dbb-...' or 'Openai' that no
+                # query could ever match.
+                company_name = display_name_for(company_folder.name)
 
                 print(f"   [{i}/{len(company_folders)}] {company_name}")
 

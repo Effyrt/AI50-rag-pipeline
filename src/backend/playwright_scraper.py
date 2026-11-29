@@ -154,7 +154,9 @@ class PlaywrightScraper:
         company_name: str,
         website: str,
         output_dir: Path,
-        forbes_data: List[Dict]
+        forbes_data: List[Dict],
+        page_types: Optional[List[str]] = None,
+        preferred_urls: Optional[Dict[str, str]] = None,
     ) -> Dict:
         """
         Scrape all pages for a company
@@ -165,6 +167,11 @@ class PlaywrightScraper:
             website: Company website URL
             output_dir: Directory to save results
             forbes_data: Forbes AI 50 data for reference
+            page_types: Only fetch these page types (daily refresh: about, careers,
+                blog). None fetches all of them.
+            preferred_urls: page_type -> URL the page was found at last time; tried
+                before the default patterns. Without it, a delta run that skips the
+                homepage would lose the footer-link discovery and guess paths again.
             
         Returns:
             Dictionary with scraping results
@@ -186,11 +193,21 @@ class PlaywrightScraper:
             ('team', ['/team', '/leadership', '/founders'])
         ]
         
+        if page_types is not None:
+            wanted = set(page_types)
+            pages_to_fetch = [(pt, pats) for pt, pats in pages_to_fetch if pt in wanted]
+        if preferred_urls:
+            pages_to_fetch = [
+                (pt, list(dict.fromkeys(([preferred_urls[pt]] if preferred_urls.get(pt) else []) + pats)))
+                for pt, pats in pages_to_fetch
+            ]
+
         results = {
             'company_id': company_id,
             'company_name': company_name,
             'website': website,
             'pages_scraped': 0,
+            'attempted': [pt for pt, _ in pages_to_fetch],
             'success': {},
             'errors': []
         }
