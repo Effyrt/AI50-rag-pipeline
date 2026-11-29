@@ -30,6 +30,9 @@ chmod +x gcp/*.sh
   - `gen-lang-client-0653324487-dashboards` (generated dashboards)
 - Creates Secret Manager secret for OpenAI API key
 - Enables required GCP APIs
+- Uploads the seed list to the raw-data bucket
+- Creates one service account per workload (`ai50-{scraper,extractor,rag-indexer,api,ui}-sa`)
+  with access only to the buckets and secret it uses — see `gcp/README.md`
 
 **Estimated Time**: 5 minutes
 
@@ -37,10 +40,8 @@ chmod +x gcp/*.sh
 
 ### Step 2: Upload Seed Data
 
-```bash
-# Upload Forbes seed data to GCS
-gsutil cp data/forbes_ai50_seed.json gs://gen-lang-client-0653324487-raw-data/
-```
+Done by `setup_gcp.sh` in step 1. The images also ship the seed, so the jobs do not
+depend on the bucket copy.
 
 ---
 
@@ -52,12 +53,13 @@ gsutil cp data/forbes_ai50_seed.json gs://gen-lang-client-0653324487-raw-data/
 ```
 
 **What this does:**
-- Builds scraper Docker image (Playwright-based)
-- Builds extractor Docker image (5-pass with instructor/pydantic)
+- Builds the scraper, extractor, RAG index builder, API and UI images
 - Pushes images to Google Container Registry
-- Creates Cloud Run Jobs:
-  - `ai50-scraper` (2GB RAM, 2 CPUs, 1-hour timeout)
-  - `ai50-extractor` (4GB RAM, 2 CPUs, 30-min timeout)
+- Creates Cloud Run Jobs, each running as its own service account:
+  - `ai50-scraper` (2GB RAM, 2 CPUs, 50 tasks × 2-hour timeout)
+  - `ai50-extractor` (4GB RAM, 2 CPUs, 2-hour timeout)
+  - `ai50-rag-index-builder` (4GB RAM, 2 CPUs, 1-hour timeout)
+- Deploys the `ai50-api` and `ai50-ui` Cloud Run services (scale to zero)
 
 **Estimated Time**: 10-15 minutes
 
@@ -74,8 +76,11 @@ gsutil cp data/forbes_ai50_seed.json gs://gen-lang-client-0653324487-raw-data/
 - Creates Cloud Composer environment (`ai50-composer`)
 - Installs Python dependencies (instructor, pydantic, playwright, etc.)
 - Sets up Airflow variables
-- Uploads one DAG:
-  - `ai50_daily_refresh` – Manually triggered DAG that runs scraping **and** extraction for all 50 companies in sequence
+- Uploads the DAGs in `airflow/dags/`:
+  - `ai50_full_ingest_dag` (`@once`) – full scrape of all 50 companies, then the RAG index
+  - `ai50_daily_refresh_dag` (`0 3 * * *`) – delta refresh of About/Careers/Blog,
+    re-extraction of changed companies, RAG index rebuild, per-company report
+  - `ai50_structured_dag` (manual) – scrape + extract on demand
 
 **Estimated Time**: 25-30 minutes (Composer creation is slow)
 
@@ -88,21 +93,21 @@ gsutil cp data/forbes_ai50_seed.json gs://gen-lang-client-0653324487-raw-data/
 ```bash
 # Test scraper for one company
 gcloud run jobs execute ai50-scraper \
-  --region=us-central1 \
-  --env-vars="COMPANY_ID=6bd457d9-54f4-40e1-9d65-7b43d30c1644,GCP_PROJECT_ID=gen-lang-client-0653324487"
+  --region=us-central1 --wait \
+  --update-env-vars="COMPANY_ID=6bd457d9-54f4-40e1-9d65-7b43d30c1644"
 
 # Test extractor for one company
 gcloud run jobs execute ai50-extractor \
-  --region=us-central1 \
-  --env-vars="COMPANY_ID=6bd457d9-54f4-40e1-9d65-7b43d30c1644,GCP_PROJECT_ID=gen-lang-client-0653324487"
+  --region=us-central1 --wait \
+  --update-env-vars="COMPANY_ID=6bd457d9-54f4-40e1-9d65-7b43d30c1644"
 ```
 
 #### Option B: Test Airflow DAG
 
 1. Go to Airflow UI (get URL from setup_composer.sh output)
-2. Enable `ai50_daily_refresh`
-3. Trigger manually (runs scraper first, then extractor)
-4. Monitor the two-task workflow until both turn green
+2. Enable `ai50_daily_refresh_dag`
+3. Trigger manually
+4. Monitor until all five tasks are green; `log_completion` lists each company's outcome
 
 ---
 
@@ -112,10 +117,10 @@ gcloud run jobs execute ai50-extractor \
 ┌───────────────────────────────────────────────────────────────┐
 │                     AIRFLOW (Cloud Composer)                   │
 │                                                               │
-│                ┌─────────────────────────────┐                │
-│                │ ai50_daily_refresh (manual) │                │
-│                │ scrape → extract → done     │                │
-│                └─────────────────────────────┘                │
+│            ┌─────────────────────────────────────┐            │
+│            │ ai50_daily_refresh_dag (0 3 * * *)  │            │
+│            │ scrape → extract → index → report   │            │
+│            └─────────────────────────────────────┘            │
 │                              │                                │
 └──────────────────────────────┼────────────────────────────────┘
                                │

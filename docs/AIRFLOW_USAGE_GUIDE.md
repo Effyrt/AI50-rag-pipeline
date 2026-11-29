@@ -39,22 +39,28 @@ will fail at parse time. `tests/test_dags.py` enforces this.
 - **Tasks**: `load_company_list` → `scrape_company_pages` → `store_raw_to_cloud`
   → `build_rag_index` → `generate_report`
 - Scrapes 10 page types per company (homepage, about, product, careers, blog, pricing,
-  customers, partners, press, team) into the GCS raw-data bucket, then builds the vector
-  index. `store_raw_to_cloud` verifies per company and logs anything missing.
+  customers, partners, press, team) into the GCS raw-data bucket under
+  `<company_id>/runs/full_<ds>/`, then builds the vector index. `store_raw_to_cloud`
+  reads each company's run manifest, logs the outcome per company, and fails the task
+  if more than half the companies failed (`AI50_MAX_FAILURE_RATIO`).
 
 ### `ai50_daily_refresh_dag` — daily delta refresh (Lab 3)
 - **Schedule**: `0 3 * * *` (03:00 UTC daily)
 - **Tasks**: `load_company_list` → `refresh_key_pages` → `extract_structured`
   → `update_vector_db` → `log_completion`
-- Re-scrapes only the pages that change often (About, Careers, Blog) into a dated
-  per-run subfolder, so the full-load run is never overwritten. `log_completion`
-  records per-company success or failure.
+- Re-scrapes only the pages that change often (About, Careers, Blog). Each page's clean
+  text is hashed; only pages whose hash changed are published, and copies go into the
+  run's own subfolder `<company_id>/runs/daily_<ds>/`. The extractor then re-extracts
+  only companies with changes, so a quiet day costs no LLM calls.
+- `log_completion` reads every company's `run_manifest.json` and reports it as
+  succeeded (pages changed or unchanged) or failed (every page failed, or never
+  reached), with page counts. It fails the task past the same threshold as above.
 - To stop it running daily in a deployed environment, **pause the DAG in the UI** — do
   not edit the schedule, which is a graded requirement.
 
 ### `ai50_structured_dag` — manual scrape + extract
 - **Schedule**: `None` (manual trigger only)
-- Convenience DAG for running scraping and extraction on demand.
+- Convenience DAG for running a full scrape and extraction on demand (both Cloud Run Jobs).
 
 ```
 Trigger DAG → Cloud Run scraper → Raw data in GCS → Cloud Run extractor → Structured JSON in GCS
@@ -117,24 +123,28 @@ docker compose -f docker/docker-compose.airflow.yml exec airflow \
 ### Scraped Raw Data (HTML + Text)
 ```
 Bucket: gs://gen-lang-client-0653324487-raw-data/
-└── {company_id}/
-    ├── metadata.json
-    ├── homepage.html / homepage.txt
+├── forbes_ai50_seed.json
+├── vector_index/                       # Chroma store from ai50-rag-index-builder
+└── {company_id}/                       # the seed's UUID
+    ├── metadata.json                   # per page: source_url, crawled_at, sha256
+    ├── homepage.html / homepage.txt    # current version of each page...
     ├── about.html / about.txt
-    ├── product.html / product.txt
-    ├── careers.html / careers.txt
-    ├── blog.html / blog.txt
-    ├── pricing.html / pricing.txt
-    ├── customers.html / customers.txt
-    ├── partners.html / partners.txt
-    ├── press.html / press.txt
-    └── team.html / team.txt
+    ├── ... (product, careers, blog, pricing, customers, partners, press, team)
+    └── runs/
+        ├── full_2025-11-07/
+        │   ├── run_manifest.json       # changed / unchanged / failed pages
+        │   └── *.html / *.txt          # pages published by this run
+        └── daily_2026-11-28/
+            ├── run_manifest.json
+            └── careers.html / careers.txt   # only what changed
 ```
 
 ### Structured Data (LLM Output)
 ```
 Bucket: gs://gen-lang-client-0653324487-structured-data/
-└── {company_id}.json
+├── {company_id}.json                   # extractor output (Lab 5)
+├── payloads/{company_id}.json          # assembled payload the API serves (Labs 6, 11)
+└── rag/dashboards/{company}.md         # RAG dashboards saved by the API
 ```
 
 Each JSON includes:

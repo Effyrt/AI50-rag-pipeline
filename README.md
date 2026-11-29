@@ -188,7 +188,8 @@ so it is not part of the default deployment path.
    This builds and deploys:
    - `ai50-scraper` Cloud Run Job
    - `ai50-extractor` Cloud Run Job
-   - `ai50-rag-index-builder` Cloud Run Job (if RAG pipeline is deployed)
+   - `ai50-rag-index-builder` Cloud Run Job
+   - each job and service runs as its own least-privilege service account
 
 4. **Optional — managed Airflow via Cloud Composer:**
    ```bash
@@ -213,26 +214,32 @@ so it is not part of the default deployment path.
    `ai50_daily_refresh_dag` and monitor it in the Airflow UI.
 
 The `ai50_daily_refresh_dag` schedule is `0 3 * * *` (03:00 UTC), as Lab 3 requires. It
-re-scrapes the pages that change often (About, Careers, Blog) into a dated per-run
-folder, re-extracts, and refreshes the vector index.
+re-scrapes the pages that change often (About, Careers, Blog), publishes only pages whose
+content changed (with a per-run folder `<company_id>/runs/daily_<ds>/`), re-extracts only
+the companies that changed, refreshes the vector index, and reports each company's
+outcome.
 
 ### Documentation
 
 - **GCP Deployment Guide**: See `docs/GCP_DEPLOYMENT_GUIDE.md`
 - **Airflow Usage Guide**: See `docs/AIRFLOW_USAGE_GUIDE.md`
 - **Remediation Roadmap**: See `docs/ROADMAP.md`
-- **Remediation Roadmap**: See `docs/ROADMAP.md`
+- **Deployment scripts, data layout, service accounts**: See `gcp/README.md`
 
 ## 📊 Data Flow
 
-1. **Ingestion**: Airflow DAG → Scraper Job → Raw HTML/text → GCS `raw-data/`
-2. **Structured Extraction**: Airflow DAG → Extractor Job → Structured JSON → GCS `structured-data/`
-3. **RAG Index Building**: Airflow DAG → RAG Index Job → Vector Index → GCS `vector-index/`
-4. **Payload Assembly**: Structured data → Combined payloads → GCS `payloads/`
-5. **Dashboard Generation**: 
-   - RAG: Vector retrieval → LLM → Dashboard markdown
-   - Structured: Payload → LLM → Dashboard markdown
-6. **Serving**: FastAPI + Streamlit → Display dashboards
+Every artifact is keyed by the seed's `company_id` (a UUID); `src/backend/company_registry.py`
+is the one place that maps names to it.
+
+1. **Ingestion**: Scraper Job → `raw-data/<company_id>/` (current pages + `metadata.json`)
+   and `raw-data/<company_id>/runs/<run_id>/` (per-run manifest and changed pages)
+2. **Structured Extraction**: Extractor Job → `structured-data/<company_id>.json`
+3. **Payload Assembly**: same job → `structured-data/payloads/<company_id>.json`
+4. **RAG Index Building**: RAG Index Job → Chroma store → `raw-data/vector_index/`
+5. **Dashboard Generation**:
+   - RAG: Vector retrieval → LLM → Dashboard markdown (saved to `rag/dashboards/`)
+   - Structured: Payload → template → Dashboard markdown
+6. **Serving**: FastAPI (downloads `vector_index/` at startup) + Streamlit → Display dashboards
 
 ## 📁 Project Structure
 
@@ -250,6 +257,9 @@ AI50-rag-pipeline/
 │   │   ├── playwright_scraper.py      # Web scraper (Playwright)
 │   │   ├── scraper_gcp.py             # GCP scraper entry point
 │   │   ├── payload_assembler.py       # Lab 6 payload assembly
+│   │   ├── company_registry.py        # name/slug → seed company_id resolution
+│   │   ├── raw_store.py               # raw-data layout + delta publishing
+│   │   ├── rag_gcp.py                 # RAG index builder job entry point
 │   │   └── github_api.py              # GitHub visibility metrics
 │   ├── frontend/
 │   │   └── streamlit_app.py           # Streamlit UI
@@ -308,7 +318,9 @@ docker compose -f docker/docker-compose.airflow.yml exec airflow \
 # Exercise the scoring path with no API calls
 python scripts/run_eval.py --companies ExampleCo --dry-run
 
-# Real run — needs OPENAI_API_KEY and scraped data under data/raw/
+# Real run — needs OPENAI_API_KEY, scraped pages under data/raw/<company_id>/,
+# assembled payloads under data/payloads/<company_id>.json and a built vector index.
+# Company names are resolved against the seed, case-insensitively.
 python scripts/run_eval.py --companies anthropic,databricks,abridge,hebbia,xai \
                            --scorer "<your name>"
 ```
@@ -318,9 +330,16 @@ python scripts/run_eval.py --companies anthropic,databricks,abridge,hebbia,xai \
 Each requires credentials and writes to GCS:
 
 ```bash
-python -m src.backend.scraper_gcp      # scraping
-python -m src.backend.extractor_gcp    # 5-pass extraction
-python -m src.backend.rag_pipeline     # RAG indexing + generation
+python -m src.backend.scraper_gcp      # scraping (RUN_MODE=daily for a delta run)
+python -m src.backend.extractor_gcp    # 5-pass extraction + payload assembly
+python -m src.backend.rag_gcp          # RAG index build
+```
+
+To scrape to local disk instead (Lab 1 local dev; needs Playwright's Chromium):
+
+```bash
+RAW_LOCAL_DIR=data/raw python -m src.backend.scraper_gcp
+python src/backend/index_all_companies.py   # index data/raw/ into data/vector_db/
 ```
 
 ## 📝 Key Technologies

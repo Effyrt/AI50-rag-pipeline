@@ -213,7 +213,9 @@ The company operates through multiple revenue streams...
 
 3. **`ai50-rag-index-builder`**
    - Builds the Chroma vector index
-   - Outputs to `vector-index/`
+   - Outputs to `raw-data/vector_index/`, which the API downloads at startup
+
+Each job runs as its own service account with access only to the buckets it uses.
 
 
 **✅ Checkpoint:** All three pipeline jobs execute successfully.
@@ -235,7 +237,9 @@ gcloud composer environments describe ai50-composer \
 
 ### DAG Workflow
 
-The `ai50_daily_refresh` DAG orchestrates both pipelines:
+The `ai50_daily_refresh_dag` DAG (`0 3 * * *`) orchestrates both pipelines. The scraper
+re-checks About, Careers and Blog and publishes only pages whose content changed; the
+extractor re-processes only those companies:
 
 ```
 ┌─────────────┐
@@ -250,10 +254,11 @@ The `ai50_daily_refresh` DAG orchestrates both pipelines:
 └────┬───┘ └────┬─────┘
      ↓          ↓
      GCS       GCS
-structured/  vector-index/
+structured/  vector_index/
 ```
 
-**✅ Checkpoint:** `ai50_daily_refresh` DAG runs successfully with all tasks green.
+**✅ Checkpoint:** `ai50_daily_refresh_dag` runs successfully with all tasks green, and
+`log_completion` lists each company as succeeded or failed.
 
 ---
 

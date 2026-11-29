@@ -58,7 +58,7 @@ One or two sentences per company, so each score is defensible under questioning.
 ## How to fill this in
 
 1. **Prerequisites.** `OPENAI_API_KEY` set, and scraped text present under
-   `data/raw/<company>/` (run the scraper first — the hallucination check needs the
+   `data/raw/<company_id>/` (run the scraper first — the hallucination check needs the
    source material a dashboard should be grounded in). For the structured pipeline,
    assembled payloads must exist under `data/payloads/`.
 

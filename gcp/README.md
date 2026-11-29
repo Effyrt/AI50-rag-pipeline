@@ -1,203 +1,89 @@
-# GCP Deployment Guide
+# gcp/ — deployment scripts
 
-This directory contains scripts and configuration for deploying the RAG pipeline to Google Cloud Platform.
+Scripts that stand up the pipeline on Google Cloud. Run them from the **repo root**, in
+this order. The step-by-step walkthrough is in [`docs/GCP_DEPLOYMENT_GUIDE.md`](../docs/GCP_DEPLOYMENT_GUIDE.md).
 
-## Architecture
+| Script | What it does |
+|---|---|
+| `setup_gcp.sh` | Enables APIs; creates the raw, structured and dashboards buckets; stores the OpenAI key in Secret Manager; uploads the seed list; creates one service account per workload with bucket-scoped access |
+| `build_and_deploy.sh` | Builds all five images and deploys three Cloud Run **Jobs** (`ai50-scraper`, `ai50-extractor`, `ai50-rag-index-builder`) and two Cloud Run **services** (`ai50-api`, `ai50-ui`) |
+| `setup_scheduler.sh` | Schedules the three jobs with Cloud Scheduler (weekly by default, within the free tier) |
+| `setup_composer.sh` | Optional: hosted Airflow (Cloud Composer). No free tier, so not on the default path |
+
+## What runs where
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                         GCP PROJECT                             │
-├─────────────────────────────────────────────────────────────────┤
-│                                                                 │
-│  ┌─────────────────┐         ┌──────────────────┐             │
-│  │  Cloud Storage  │         │  Secret Manager  │             │
-│  │  (GCS Bucket)   │         │                  │             │
-│  ├─────────────────┤         │ - openai-api-key │             │
-│  │ • raw/          │         └──────────────────┘             │
-│  │ • structured/   │                                           │
-│  │ • vector_index/ │                                           │
-│  │ • payloads/     │                                           │
-│  └─────────────────┘                                           │
-│         │                                                       │
-│         │                                                       │
-│  ┌──────▼──────────────────────────────────────┐              │
-│  │        Cloud Run Job: rag-index-builder     │              │
-│  ├─────────────────────────────────────────────┤              │
-│  │  1. Download raw data from GCS              │              │
-│  │  2. Chunk text (1000 chars, 200 overlap)    │              │
-│  │  3. Generate embeddings (OpenAI)            │              │
-│  │  4. Build FAISS index                       │              │
-│  │  5. Upload index back to GCS                │              │
-│  │                                              │              │
-│  │  Resources: 2 vCPU, 4GB RAM                 │              │
-│  │  Timeout: 30 minutes                        │              │
-│  └──────────────────────────────────────────────┘              │
-│                                                                 │
-│  ┌─────────────────────────────────────────────┐              │
-│  │  Future: Cloud Composer (Airflow)           │              │
-│  │  - Full ingest DAG (Labs 2)                 │              │
-│  │  - Daily refresh DAG (Labs 3)               │              │
-│  └─────────────────────────────────────────────┘              │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
+Cloud Scheduler (or the Airflow DAGs)
+  │
+  ├─ ai50-scraper            Playwright; one task per company
+  │     writes gs://<project>-raw-data/<company_id>/...
+  ├─ ai50-extractor          instructor + pydantic, 5 passes
+  │     reads  raw-data/<company_id>/...
+  │     writes gs://<project>-structured-data/<company_id>.json
+  │            gs://<project>-structured-data/payloads/<company_id>.json
+  └─ ai50-rag-index-builder  Chroma + all-MiniLM-L6-v2 (local embeddings)
+        reads  raw-data/<company_id>/<page>.txt
+        writes gs://<project>-raw-data/vector_index/
+
+ai50-api (FastAPI)   reads payloads and vector_index/, writes rag/dashboards/
+ai50-ui  (Streamlit) calls ai50-api over HTTP only
 ```
 
-## Prerequisites
+## Raw-data layout
 
-1. **GCP Account** with billing enabled
-2. **gcloud CLI** installed: https://cloud.google.com/sdk/docs/install
-3. **Project ID**: Create a new GCP project or use existing
-4. **OpenAI API Key**: For embeddings
+```
+<company_id>/                    # the seed's UUID, never a name slug
+├── <page>.txt / <page>.html     # current version of each page
+├── metadata.json                # per-page source_url, crawled_at, content hash
+└── runs/
+    ├── full_<date>/             # one folder per run (Lab 3)
+    │   ├── run_manifest.json    # every page attempted: changed / unchanged / failed
+    │   └── <page>.txt|.html     # pages that changed in this run
+    └── daily_<date>/...
+```
 
-## Quick Start
+A daily run (`RUN_MODE=daily`) re-scrapes About, Careers and Blog, hashes each page's
+clean text, and publishes only pages that changed. The extractor then re-extracts only
+companies with changes. The DAGs report each company's outcome from its
+`run_manifest.json`.
 
-### 1. Configure Project
+## Service accounts
 
-Edit `deploy_rag_job.sh` and set your project ID:
+`setup_gcp.sh` creates one identity per workload. Grants are on specific buckets, never
+project-wide, and none of the workloads uses the default compute account (which holds
+project Editor).
+
+| Identity | raw-data | structured-data | openai-api-key |
+|---|---|---|---|
+| `ai50-scraper-sa` | read/write | – | – |
+| `ai50-extractor-sa` | read | read/write | read |
+| `ai50-rag-indexer-sa` | read/write | – | – |
+| `ai50-api-sa` | read | read/write | read |
+| `ai50-ui-sa` | – | – | – |
+
+## Running a job by hand
 
 ```bash
-PROJECT_ID="your-gcp-project-id"  # Change this!
-REGION="us-central1"              # Or your preferred region
+# One company, full scrape
+gcloud run jobs execute ai50-scraper --region=us-central1 --wait \
+  --update-env-vars=COMPANY_ID=cb8d08ba-1dbb-4078-90bc-7a4fa3161905
+
+# Delta refresh of the key pages for every company
+gcloud run jobs execute ai50-scraper --region=us-central1 --wait \
+  --update-env-vars=RUN_MODE=daily,RUN_ID=daily_$(date -u +%F)
+
+gcloud run jobs execute ai50-extractor --region=us-central1 --wait
+gcloud run jobs execute ai50-rag-index-builder --region=us-central1 --wait
+
+gcloud run jobs executions list --region=us-central1 --limit=5
 ```
 
-### 2. Authenticate with GCP
+## Scraping locally instead of to GCS
+
+Lab 1 allows local storage for development. The same job writes the same layout to
+local disk when `RAW_LOCAL_DIR` is set (needs Playwright's Chromium installed):
 
 ```bash
-gcloud auth login
-gcloud config set project your-gcp-project-id
+RAW_LOCAL_DIR=data/raw COMPANY_IDS=cb8d08ba-1dbb-4078-90bc-7a4fa3161905 \
+  python -m src.backend.scraper_gcp
 ```
-
-### 3. Deploy
-
-```bash
-cd gcp
-chmod +x deploy_rag_job.sh
-./deploy_rag_job.sh
-```
-
-The script will guide you through **7 checkpoints**:
-- ✅ Checkpoint 1: Verify GCP setup
-- ✅ Checkpoint 2: Create GCS bucket
-- ✅ Checkpoint 3: Upload raw data
-- ✅ Checkpoint 4: Store API key in Secret Manager
-- ✅ Checkpoint 5: Build Docker image
-- ✅ Checkpoint 6: Create Cloud Run Job
-- ✅ Checkpoint 7: Execute job
-
-### 4. Monitor Execution
-
-```bash
-# View job status
-gcloud run jobs describe rag-index-builder --region=us-central1
-
-# Stream logs
-gcloud run jobs executions list --job=rag-index-builder --region=us-central1
-```
-
-### 5. Download Results
-
-```bash
-# Download the built index
-gsutil -m cp -r gs://ai50-pipeline-data/vector_index data/
-
-# Verify files
-ls -lh data/vector_index/
-# Should see: faiss.index, chunks.pkl, metadata.pkl
-```
-
-## Cost Estimate
-
-| Service | Usage | Cost |
-|---------|-------|------|
-| Cloud Storage | ~1GB storage | $0.02/month |
-| Cloud Run | 1 execution (5-10 min) | $0.01 |
-| OpenAI Embeddings | ~200K tokens | $0.004 |
-| Secret Manager | 1 secret | Free |
-| **Total** | | **~$0.03** per build |
-
-## Manual Execution
-
-If you want to run the job manually later:
-
-```bash
-# Execute job
-gcloud run jobs execute rag-index-builder --region=us-central1 --wait
-
-# Get execution details
-EXECUTION_NAME=$(gcloud run jobs executions list \
-    --job=rag-index-builder \
-    --region=us-central1 \
-    --limit=1 \
-    --format="value(name)")
-
-# View logs
-gcloud logging read "resource.type=cloud_run_job \
-    AND resource.labels.job_name=rag-index-builder \
-    AND resource.labels.execution_name=$EXECUTION_NAME" \
-    --limit=100 \
-    --format=json
-```
-
-## Integration with Airflow (Labs 2 & 3)
-
-Once Cloud Composer is set up, integrate this job into your DAGs:
-
-```python
-from airflow.providers.google.cloud.operators.cloud_run import CloudRunExecuteJobOperator
-
-build_rag_index = CloudRunExecuteJobOperator(
-    task_id='build_rag_index',
-    project_id='your-project-id',
-    region='us-central1',
-    job_name='rag-index-builder',
-    dag=dag,
-)
-```
-
-## Troubleshooting
-
-### Job fails with "Out of memory"
-```bash
-# Increase memory allocation
-gcloud run jobs update rag-index-builder \
-    --region=us-central1 \
-    --memory=8Gi \
-    --cpu=4
-```
-
-### Can't access Secret Manager
-```bash
-# Grant Cloud Run service account access
-gcloud secrets add-iam-policy-binding openai-api-key \
-    --member="serviceAccount:PROJECT_NUMBER-compute@developer.gserviceaccount.com" \
-    --role="roles/secretmanager.secretAccessor"
-```
-
-### Upload/Download too slow
-```bash
-# Use parallel transfers
-gsutil -m cp -r data/raw gs://ai50-pipeline-data/raw/
-```
-
-## Clean Up
-
-```bash
-# Delete Cloud Run job
-gcloud run jobs delete rag-index-builder --region=us-central1 --quiet
-
-# Delete GCS bucket (WARNING: deletes all data!)
-gsutil -m rm -r gs://ai50-pipeline-data
-
-# Delete secret
-gcloud secrets delete openai-api-key --quiet
-```
-
-## Next Steps
-
-1. ✅ **Lab 7**: RAG index build (this deployment)
-2. 🔄 **Lab 2**: Create Airflow DAG for full ingestion
-3. 🔄 **Lab 3**: Create Airflow DAG for daily refresh
-4. 🔄 **Lab 8**: Deploy FastAPI + Streamlit on Cloud Run
-
-
-
