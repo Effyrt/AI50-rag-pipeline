@@ -464,6 +464,13 @@ requires.
 
 ✅ **Done when:** a second consecutive run measurably skips unchanged pages, with the reduction recorded.
 
+> **Status (2026-11-29): implemented, verified offline.** `src/backend/raw_store.py` hashes each
+> page's clean text into `<company_id>/metadata.json` and publishes only changed pages; every
+> run writes `<company_id>/runs/<run_id>/run_manifest.json`; the extractor skips companies with
+> no changes. `tests/test_batch_jobs.py::TestScrapeOneEndToEnd` runs a full then a daily scrape
+> through the real job code against local storage: the daily run publishes 0 of 3 pages when
+> nothing changed. A measured reduction on the live bucket still needs one real daily run.
+
 ### 🚪 Phase 4 gate
 
 - [ ] No hard-coded model strings
@@ -521,6 +528,13 @@ which every Cloud Run Job then runs as. Create dedicated service accounts per jo
 the buckets and secrets each one needs, scripted rather than console-applied.
 
 ✅ **Done when:** no job uses `<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`, and IAM is reproducible from `setup_gcp.sh`.
+
+> **Status (2026-11-29): implemented in the scripts, not yet applied.** `setup_gcp.sh` creates
+> `ai50-{scraper,extractor,rag-indexer,api,ui}-sa` with bucket-scoped grants only (table in
+> `gcp/README.md`); `build_and_deploy.sh` passes `--service-account` for all three jobs and
+> both services; `tests/test_deployment_config.py::TestLeastPrivilege` guards it. Remaining:
+> run both scripts against the project, and Composer (off the default path) still uses the
+> default account.
 
 ### T-5.4 — Pin and prune dependencies ⏱ 4 h 👤 P
 
@@ -633,18 +647,22 @@ Performed end-to-end by whoever wrote **least** of the code:
 
 ## Progress tracker
 
-Last updated: 2026-08-05.
+Last updated: 2026-11-29.
 
 ```
-Phase 1  Graded deliverables    [~][ ][ ][x][x][ ]     2/6  (+2 partial)
-Phase 2  Pipeline runs          [x][x][x][x][ ]        4/5
+Phase 1  Graded deliverables    [~][ ][ ][x][x][~]     2/6  (+2 partial)
+Phase 2  Pipeline runs          [x][x][x][x][~]        4/5  (+1 partial)
 Phase 3  Docs true              [x][x][x][x][x]        5/5
-Phase 4  Correctness            [x][x][x][x][x][ ]     5/6
-Phase 5  Security               [x][x][ ][x]           3/4
+Phase 4  Correctness            [x][x][x][x][x][~]     5/6  (+1 partial)
+Phase 5  Security               [x][x][~][x]           3/4  (+1 partial)
 Phase 6  Cleanup & handover     [x][x][~]              2/3  (+1 partial)
                                                   ─────────
-                                                  21/29 tasks
+                                                  21/29 complete, 6 partial, 2 not started
 ```
+
+Every remaining item needs something a dev container does not have: an `OPENAI_API_KEY`,
+GCP credentials, or a person to score dashboards. Nothing is left that can be done from code
+alone.
 
 Legend: `x` complete · `~` harness/scaffolding built but blocked on credentials · ` ` not started
 
@@ -656,10 +674,10 @@ Legend: `x` complete · `~` harness/scaffolding built but blocked on credentials
 | T-1.2 | `EVAL.md` restructured with rubric + instructions | Scoring needs an API key and scraped `data/raw/` |
 | T-1.3 | — | Depends on T-1.2 |
 | T-1.6 | **Deploy path implemented**: `Dockerfile.api`/`Dockerfile.ui`, cloudbuild configs, and `gcloud run deploy` for both services at `--min-instances=0` | Running it needs GCP credentials; two URLs then go in the README |
-| T-2.5 | **Evidence pipeline implemented**: `.github/workflows/dag-validation.yml` produces parse, structure and coordination-task evidence as CI artifacts | Full 50-company run evidence needs the `GCP_SA_KEY` secret |
-| T-4.6 | — | Needs a live GCS side-file store to verify against |
-| T-5.3 | Scheduler service account with `run.invoker` added in `setup_scheduler.sh` | Cloud Run Jobs still use the default compute SA |
-| T-6.3 | Suite + harness verified locally | Full walkthrough needs Docker and credentials |
+| T-2.5 | **Evidence pipeline implemented**: `.github/workflows/dag-validation.yml` produces parse, structure and coordination-task evidence as CI artifacts. Re-verified 2026-11-29 with Airflow 2.9.3: 3 DAGs, 0 import errors | Full 50-company run evidence needs the `GCP_SA_KEY` secret |
+| T-4.6 | **Implemented** (content-hash delta, per-run manifests, extractor skip); verified offline through the real job code | One live daily run to record the reduction |
+| T-5.3 | **Implemented** in `setup_gcp.sh` / `build_and_deploy.sh` for every job and service | Applying it needs GCP credentials; Composer still uses the default SA |
+| T-6.3 | Clean clone → README install → `pytest` → API and Streamlit started and exercised locally; transcript in `docs/evidence/handover-verification.md` | `docker compose up` needs a Docker daemon; dashboards and DAG runs need credentials |
 
 ### Free-tier deployment path (added 2026-08-05)
 
@@ -674,14 +692,58 @@ always-free allowances at weekly cadence:
 Binding constraint: the scraper uses ~30,000 vCPU-s per full run against a 180,000
 vCPU-s monthly allowance — about **6 runs/month**. Weekly fits; daily does not.
 
-| Metric | Baseline (`648193e`) | Now | Target |
+| Metric | Baseline (`648193e`) | 2026-08 | Now | Target |
+|---|---|---|---|---|
+| Companies scored in `EVAL.md` | 0 | 0 | 0 | **≥ 5** |
+| Graded deliverables complete | 6 of 8 | 7 of 8 | 7 of 8 | **8 of 8** |
+| DAGs that parse with no import errors (Airflow 2.9.3) | 1 of 3 | 3 of 3 | 3 of 3 | **all** |
+| Cloud Run Jobs that start and match what the DAGs expect | 0 of 3 | 0 of 3 * | 3 of 3 † | **3 of 3** |
+| Documented claims contradicting code | 10 | 0 * | 0 | **0** |
+| Silent-fallback code paths | 3 | 0 | 0 | **0** |
+| Automated tests | 0 | 115 | **209 passing** | passing in CI |
+
+\* Overstated at the time: the 2026-11-29 review (below) found the job images could not
+start, the RAG job was never deployed, and the DAGs' verification read paths nothing wrote.
+† By static checks and offline tests; not yet executed on GCP.
+
+### Second review (2026-11-29)
+
+An independent review of PR #1 and a follow-up read of the code paths it touched found
+defects that the earlier pass and its tests missed, mostly from one root cause: the
+scraper, extractor and assembler key files by the seed's `company_id` (UUID), while the API,
+eval harness, RAG indexers and DAGs derived a key from the company name.
+
+| # | Defect | Effect | Fixed in |
 |---|---|---|---|
-| Companies scored in `EVAL.md` | 0 | 0 | **≥ 5** |
-| Graded deliverables complete | 6 of 8 | 7 of 8 | **8 of 8** |
-| DAGs that can succeed as deployed | 1 of 3 | 3 of 3 | **all** |
-| Documented claims contradicting code | 10 | 0 | **0** |
-| Silent-fallback code paths | 3 | 0 | **0** |
-| Automated tests | 0 | **68 passing** | passing in CI |
+| R-1 | `/dashboard/structured` looked up a name slug | 404 for every real company | `api.py` via `company_registry.py` |
+| R-2 | API read `structured/payloads/<id>.json` in GCS | Deployed API never found structured data | `api.py` |
+| R-3 | Eval harness used slug paths for payloads and source text | Structured rows always skipped; hallucination check ran against empty text | `run_eval.py` |
+| R-4 | RAG indexers named companies by title-cased UUID folder | Retrieval filter could never match | `index_all_companies.py`, `rag_gcp.py` |
+| R-5 | Job Dockerfiles ran `src.scraper_gcp` etc. (moved to `src/backend/`) | All three jobs died at startup | `gcp/Dockerfile.*` |
+| R-6 | `ai50-rag-index-builder` never built or deployed; image named differently | Both DAGs' RAG tasks failed | `build_and_deploy.sh`, `cloudbuild.rag.yaml` |
+| R-7 | Scraper ignored `RUN_MODE`/`RUN_ID`/`PAGES` | Daily run = full re-scrape overwriting the full load | `scraper_gcp.py`, `raw_store.py` |
+| R-8 | DAG verification read `raw/<slug>/...` | Reported 50/50 missing after a good run, and still passed | `ai50_common.py` |
+| R-9 | GCS "skip" path only wrapped `GCSHook()` | Local Airflow without credentials crashed | `ai50_common.connect_gcs` |
+| R-10 | `rag_gcp.py` built the index in one dir, uploaded from another | Every index run exited 1 | `rag_gcp.py` |
+| R-11 | `index_all_companies.py` read `src/data/raw` | Local indexing crashed | `index_all_companies.py` |
+| R-12 | Extractor read the seed from a bucket object nothing uploaded | Extraction failed before starting | `extractor_gcp.py`, `setup_gcp.sh` |
+| R-13 | Scraper wrote `pages_scraped` as an int; extractor expects a list | Every provenance `source_url` empty | `raw_store.py` |
+| R-14 | Nothing wrote RAG dashboards; API started with an empty index on Cloud Run | RAG column always empty in the UI | `api.py`, `streamlit_app.py` |
+| R-15 | Streamlit cached `None` after a failed call | "API unreachable" for minutes after a blip | `streamlit_app.py` |
+| R-16 | Hallucination check: whole-line "Not disclosed" exemption; string-matched amounts | Missed invented figures; flagged real ones | `evaluator.py` |
+| R-17 | `/rag/search` "score" was a distance | Read backwards | `rag_pipeline.py` |
+
+Found by the clean-clone walkthrough (`docs/evidence/handover-verification.md`):
+
+| # | Defect | Effect | Fixed in |
+|---|---|---|---|
+| R-18 | README said Python 3.10+ | `pip install -r requirements.txt` fails on 3.13 (greenlet, numpy 1.26) | `README.md`, `.python-version` |
+| R-19 | `pyarrow` unpinned; resolves to a NumPy-2-only release | Streamlit crashed rendering the company table | `requirements.txt`, `requirements-ui.txt` |
+| R-20 | `PyYAML==6.0.2` in requirements-dev vs kubernetes' `>=6.0.3` | Conflicting environment when both files are installed | `requirements-dev.txt` |
+| R-21 | Both compose routes broken (root Dockerfile: py3.9, API only, curl missing) | `docker compose up` never served :8501 (Lab 10) | `docker-compose.yml`, `docker/docker-compose.yml`, `Dockerfile` |
+| R-22 | A test wrote into the repo's `data/rag/` | Fresh checkouts reported a RAG dashboard nobody generated | `tests/conftest.py` (isolation + guard) |
+
+Each fix has a regression test, and each test was checked by reintroducing the bug.
 
 Update the tracker at each phase gate.
 

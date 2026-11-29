@@ -142,7 +142,7 @@ st.dataframe(
     company_df,
     column_config={
         "Company": st.column_config.TextColumn("Company", width="medium"),
-        "Founded": st.column_config.NumberColumn("Founded", width="small"),
+        "Founded": st.column_config.NumberColumn("Founded", width="small", format="%d"),  # not "2,018"
         "Headquarters": st.column_config.TextColumn("Headquarters", width="medium"),
         "Website": st.column_config.TextColumn("Website", width="medium"),
     },
@@ -183,10 +183,17 @@ def generate_rag_dashboard(company_name):
         response = requests.post(
             f"{API_BASE}/dashboard/rag", json={"company_name": company_name}, timeout=300
         )
-        response.raise_for_status()
-        return response.json()["dashboard"], None
     except Exception as e:
         return None, str(e)
+    if not response.ok:
+        # Surface the API's own explanation (e.g. the embedding model could not be
+        # downloaded, or OPENAI_API_KEY is missing), not just "500 Server Error".
+        try:
+            detail = response.json().get("detail")
+        except ValueError:
+            detail = response.text[:300]
+        return None, f"HTTP {response.status_code}: {detail}"
+    return response.json()["dashboard"], None
 
 
 st.header(f"📊 {selected_company}")

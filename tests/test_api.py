@@ -83,13 +83,8 @@ class TestStructuredDashboardEndpoint:
         assert r.status_code == 404
         assert "not found" in r.json()["detail"].lower()
 
-    def test_404_detail_names_the_data_source(self, api_client, monkeypatch, tmp_path):
+    def test_404_detail_names_the_data_source(self, api_client):
         """A seed company with no structured data on disk: the 404 says where it looked."""
-        monkeypatch.chdir(tmp_path)
-        (tmp_path / "data").mkdir()
-        (tmp_path / "data" / "forbes_ai50_seed.json").write_text(
-            (Path(__file__).resolve().parents[1] / "data" / "forbes_ai50_seed.json").read_text()
-        )
         r = api_client.post("/dashboard/structured", json={"company_name": "Abridge"})
         assert r.status_code == 404
         detail = r.json()["detail"]
@@ -119,9 +114,13 @@ ABRIDGE_ID = "cb8d08ba-1dbb-4078-90bc-7a4fa3161905"
 
 @pytest.fixture
 def workdir(monkeypatch, tmp_path, repo_root):
-    """Run the API against an empty data/ directory holding only the seed."""
+    """Run the API against an empty data/ directory holding only the seed.
+
+    api_client already does this for tests that use it; this fixture covers tests
+    that call api functions directly.
+    """
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "data").mkdir()
+    (tmp_path / "data").mkdir(exist_ok=True)
     (tmp_path / "data" / "forbes_ai50_seed.json").write_text(
         (repo_root / "data" / "forbes_ai50_seed.json").read_text()
     )

@@ -5,5 +5,7 @@
 # is what makes the UI container image small (tens of MB rather than gigabytes).
 
 streamlit==1.38.0
+pyarrow==18.1.0                  # transitive (streamlit); unpinned it resolves to a release
+                                 # needing NumPy >= 2, and st.dataframe crashes with numpy==1.26.4
 requests==2.32.3
 pandas==2.2.3

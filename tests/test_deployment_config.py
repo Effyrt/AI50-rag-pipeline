@@ -331,3 +331,17 @@ class TestLocalDocker:
         if "curl" in dockerfile.split("HEALTHCHECK", 1)[-1]:
             assert "apt-get install" in dockerfile and " curl" in dockerfile
         assert "python:3.9" not in dockerfile
+
+
+@pytest.mark.parametrize("req", ["requirements.txt", "requirements-ui.txt"])
+def test_pyarrow_pinned_wherever_streamlit_is(req):
+    """st.dataframe imports pyarrow. Unpinned, it resolved to a release requiring
+    NumPy >= 2, and the UI crashed against requirements.txt's numpy==1.26.4."""
+    pins = {}
+    for line in (REPO_ROOT / req).read_text().splitlines():
+        line = line.split("#", 1)[0].strip()
+        if "==" in line:
+            name, version = line.split("==", 1)
+            pins[name.strip().lower()] = version.strip()
+    if "streamlit" in pins:
+        assert "pyarrow" in pins, f"{req} installs streamlit but leaves pyarrow unpinned"

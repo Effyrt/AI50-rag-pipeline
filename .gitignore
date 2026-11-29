@@ -258,6 +258,8 @@ LAB0_SUMMARY.md
 *.md
 !README.md
 !docs/*.md
+!docs/evidence/
+!docs/evidence/*.md
 
 # Internal planning docs (kept local, not part of the submitted repo)
 # This must come after !docs/*.md — the last matching rule wins.
